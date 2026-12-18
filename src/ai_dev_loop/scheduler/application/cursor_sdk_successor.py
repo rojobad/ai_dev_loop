@@ -190,7 +190,10 @@ class CursorSdkSuccessorService:
             or source.block_reason_kind not in {"cursor_failure", "cursor_sdk_preflight_failed"}
             or not isinstance(source.context.cursor, CursorSdkBinding)
         ):
-            raise _invalid("Cursor SDK forced recovery requires a supported blocked SDK turn")
+            raise _invalid(
+                "Cursor SDK forced recovery requires a cursor_failure block "
+                "or an authenticated unsent preflight timeout"
+            )
         if (
             self.store.get_nonterminal_attempt_for_run(conn, source_run_id) is not None
             or self.store.has_abort_requested_for_run(conn, source_run_id)
