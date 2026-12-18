@@ -455,8 +455,24 @@ congelada y los bytes del acarreo de presupuesto. Abortos, procesos activos,
 holds sin resolver y dueños de worktree en conflicto se rechazan. `scheduler
 sequence abort` cancela un reemplazo pendiente y no materializa fases futuras.
 
+Una corrección bloqueada por `cursor_sdk_preflight_failed` tiene una ruta manual
+adicional con `--check` y `--force` cuando la evidencia autenticada registra
+`timeout` en la operación `preflight`, no existe el dispatch journal del intento,
+`native_run_id` es nulo y la captura de eventos está vacía. Exige terminación,
+cero abortos/efectos pendientes y reserva disponible o todavía propia. Reconstruye
+`waiting_for_cursor_fix` desde la admisión, identidad SDK, staging, reviewer B,
+revisión y prompt persistidos; compara el patch guardado con los bytes actuales
+de `git diff --cached --binary`. Una falta o discrepancia rechaza la recuperación.
+No llama al SDK para decidir elegibilidad ni crea una reconciliación nativa.
+Publica la prueba `cursor/sdk-recovery/preflight-unsent-v1.json` y marca el evento
+de sucesor con `recovery_reason: preflight_unsent`. Conserva owner/key/agent,
+reviewer, fix, staged, presupuesto y ordinal, y encola una sola corrección en el
+sucesor. El origen queda bloqueado. Esta ruta no cubre turnos iniciales, otros
+fallos de preflight ni intentos con evidencia de envío; requiere `--force`.
+
 `reason_code` estable (resumen): `authenticated_cursor_failure` o
-`authenticated_cursor_sdk_reconciliation` (evidencia causal autenticada);
+`authenticated_cursor_sdk_reconciliation` o
+`authenticated_cursor_sdk_preflight_unsent` (evidencia causal autenticada);
 `sdk_reconciliation_missing`, `insufficient_evidence_history` /
 `insufficient_evidence_ambiguous_failure`
 / `incomplete_event_history` (historial incompleto o ambiguo); `insufficient_chat_binding`,

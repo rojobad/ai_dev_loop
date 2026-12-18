@@ -239,10 +239,14 @@ def _install_fake_sdk(root: Path) -> None:
                     super().__init__(message)
                     self.message = message
 
+            class APITimeoutError(Exception):
+                pass
+
             class AgentNotFoundError(Exception):
                 pass
 
             errors = SimpleNamespace(
+                APITimeoutError=APITimeoutError,
                 RateLimitError=RateLimitError,
                 AgentBusyError=AgentBusyError,
                 InternalServerError=InternalServerError,
@@ -580,6 +584,8 @@ def _install_fake_sdk(root: Path) -> None:
                         os.environ.get("FAKE_CURSOR_SDK_TURN_PREFLIGHT_FAILURE") == "1"
                         and _turn_identity_is_persisted()
                     ):
+                        if os.environ.get("FAKE_CURSOR_SDK_PREFLIGHT_TIMEOUT") == "1":
+                            raise APITimeoutError("synthetic preflight timeout")
                         raise RuntimeError("synthetic preflight failure")
                     return SimpleNamespace(id="fake-user")
                 def create_agent(self, options):

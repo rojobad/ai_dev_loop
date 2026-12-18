@@ -30,9 +30,11 @@ from ai_dev_loop.scheduler.domain.cursor_sdk_recovery import (
     SDK_SUCCESSOR_BASE_PROMPT_REL,
     SDK_SUCCESSOR_EFFECTIVE_PROMPT_REL,
     SDK_SUCCESSOR_RECORD_REL,
+    CursorSdkPreflightUnsentProofV1,
     CursorSdkReconciliationIntentV1,
     CursorSdkSuccessorIntentV1,
     CursorSdkSuccessorRecordV1,
+    CursorSdkTurnAuthorityV1,
 )
 from ai_dev_loop.scheduler.domain.events import (
     CursorInitialRecoverySuccessorCreatedEvent,
@@ -185,10 +187,10 @@ class CursorSdkSuccessorService:
         source, _, _ = self.store.load_validated_snapshot(conn, source_run_id)
         if (
             not isinstance(source, BlockedState)
-            or source.block_reason_kind != "cursor_failure"
+            or source.block_reason_kind not in {"cursor_failure", "cursor_sdk_preflight_failed"}
             or not isinstance(source.context.cursor, CursorSdkBinding)
         ):
-            raise _invalid("Cursor SDK forced recovery requires a cursor_failure block")
+            raise _invalid("Cursor SDK forced recovery requires a supported blocked SDK turn")
         if (
             self.store.get_nonterminal_attempt_for_run(conn, source_run_id) is not None
             or self.store.has_abort_requested_for_run(conn, source_run_id)
@@ -202,18 +204,41 @@ class CursorSdkSuccessorService:
             decisive_ready_sdk_reconciliation,
         )
 
-        relation, rec_intent, result = decisive_ready_sdk_reconciliation(
-            self.store,
-            self.artifacts,
-            conn,
-            state=source,
-        )
-        result_path = str(relation["result_artifact_path"] or "")
-        result_sha = str(relation["result_sha256"] or "")
-        if not result_path or not result_sha:
-            raise _corrupt("Cursor SDK reconciliation result binding is incomplete")
-        if result.outcome != "continuation_ready":
-            raise _invalid("Cursor SDK successor requires a reconciled failed native turn")
+        rec_intent: CursorSdkTurnAuthorityV1
+        preflight_unsent = source.block_reason_kind == "cursor_sdk_preflight_failed"
+        if preflight_unsent:
+            from ai_dev_loop.scheduler.application.cursor_sdk_preflight_recovery import (
+                PREFLIGHT_UNSENT_PROOF_REL,
+                preflight_unsent_authority,
+                require_preflight_recovery_idle,
+            )
+
+            try:
+                require_preflight_recovery_idle(self.store, conn, source)
+                rec_intent = preflight_unsent_authority(
+                    self.store, self.artifacts, conn, source, verify_current_patch=True
+                )
+            except (KeyError, ValueError, OSError, ProtectedArtifactError) as exc:
+                raise _invalid(f"Cursor SDK preflight recovery rejected: {exc}") from exc
+            result_path = PREFLIGHT_UNSENT_PROOF_REL
+            proof_bytes = rec_intent.canonical_bytes()
+            result_sha = sha256_bytes(proof_bytes)
+            self.artifacts.write_bytes_or_verify(
+                source_run_id, result_path, proof_bytes, max_bytes=len(proof_bytes)
+            )
+        else:
+            relation, rec_intent, result = decisive_ready_sdk_reconciliation(
+                self.store,
+                self.artifacts,
+                conn,
+                state=source,
+            )
+            result_path = str(relation["result_artifact_path"] or "")
+            result_sha = str(relation["result_sha256"] or "")
+            if not result_path or not result_sha:
+                raise _corrupt("Cursor SDK reconciliation result binding is incomplete")
+            if result.outcome != "continuation_ready":
+                raise _invalid("Cursor SDK successor requires a reconciled failed native turn")
         source_turn: CursorReadyState | WaitingForCursorFixState
         try:
             if rec_intent.turn_kind == "correction":
@@ -245,6 +270,8 @@ class CursorSdkSuccessorService:
             source_turn=source_turn,
             recovery_key=recovery_key,
         )
+        if preflight_unsent:
+            pending = pending.model_copy(update={"preflight_unsent": True})
         successor = self._successor_state(
             successor_run_id=successor_id,
             source_turn=source_turn,
@@ -306,6 +333,7 @@ class CursorSdkSuccessorService:
             recovery_key=recovery_key,
             failed_attempt_id=rec_intent.source_attempt_id,
             iteration=rec_intent.iteration,
+            recovery_reason="preflight_unsent" if preflight_unsent else None,
         )
         admitted = WorktreeAdmittedEvent(
             run_id=successor_id,
@@ -352,7 +380,7 @@ class CursorSdkSuccessorService:
         *,
         source_run_id: str,
         successor_run_id: str,
-        rec_intent: CursorSdkReconciliationIntentV1,
+        rec_intent: CursorSdkTurnAuthorityV1,
         relation_path: str,
         relation_sha: str,
         source_turn: CursorReadyState | WaitingForCursorFixState,
@@ -740,6 +768,24 @@ class CursorSdkSuccessorService:
                 and optional_digest is not None
             ):
                 self._copy(intent, optional_owner, optional_path, optional_digest)
+        if intent.preflight_unsent:
+            proof = CursorSdkPreflightUnsentProofV1.model_validate_json(
+                self.artifacts.read_verified_bytes(
+                    intent.source_run_id,
+                    intent.reconciliation_artifact_path,
+                    expected_sha256=intent.reconciliation_artifact_sha256,
+                )
+            )
+            checkpoint = WaitingForCursorFixState.model_validate(proof.source_state)
+            for proof_path, proof_digest in (
+                (proof.source_journal_path, proof.source_journal_sha256),
+                (
+                    checkpoint.codex.latest_correction_envelope_path,
+                    checkpoint.codex.latest_correction_envelope_sha256,
+                ),
+            ):
+                if proof_path is not None and proof_digest is not None:
+                    self._copy(intent, intent.source_run_id, proof_path, proof_digest)
         # The latest journal is independently bound by the copied identity checkpoint.
         with self.store.begin_read() as conn:
             relation = self.store.get_cursor_sdk_reconciliation_by_source_attempt(
@@ -921,34 +967,66 @@ def authenticate_sdk_successor_authority(
         )
     if record.base_prompt_sha256 != expected_base_sha:
         raise _corrupt("Cursor SDK successor base prompt changed across recovery lineage")
-    relation = store.get_cursor_sdk_reconciliation_by_source_attempt(
-        conn,
-        source_attempt_id=intent.failed_attempt_id,
-    )
-    if relation is None:
-        raise _corrupt("Cursor SDK successor reconciliation authority is missing")
-    from ai_dev_loop.scheduler.application.cursor_sdk_reconciliation import (
-        authenticate_ready_sdk_reconciliation,
-    )
+    rec_intent: CursorSdkTurnAuthorityV1
+    if intent.preflight_unsent:
+        from ai_dev_loop.scheduler.application.cursor_sdk_preflight_recovery import (
+            PREFLIGHT_UNSENT_PROOF_REL,
+            preflight_unsent_authority,
+        )
 
-    rec_intent, reconciliation = authenticate_ready_sdk_reconciliation(
-        store,
-        artifacts,
-        conn,
-        run_id=intent.source_run_id,
-        row=relation,
-    )
+        source, _, _ = store.load_validated_snapshot(conn, intent.source_run_id)
+        if not isinstance(source, BlockedState):
+            raise _corrupt("Cursor SDK preflight source must remain blocked")
+        try:
+            rec_intent = preflight_unsent_authority(
+                store, artifacts, conn, source, verify_current_patch=False
+            )
+            proof = artifacts.read_verified_bytes(
+                intent.source_run_id,
+                PREFLIGHT_UNSENT_PROOF_REL,
+                expected_sha256=intent.reconciliation_artifact_sha256,
+            )
+        except (ValueError, OSError, ProtectedArtifactError) as exc:
+            raise _corrupt("Cursor SDK preflight source evidence failed authentication") from exc
+        if (
+            proof != rec_intent.canonical_bytes()
+            or intent.reconciliation_artifact_path != PREFLIGHT_UNSENT_PROOF_REL
+        ):
+            raise _corrupt("Cursor SDK preflight proof disagrees with source authority")
+        result_path = PREFLIGHT_UNSENT_PROOF_REL
+        result_sha = sha256_bytes(proof)
+    else:
+        relation = store.get_cursor_sdk_reconciliation_by_source_attempt(
+            conn,
+            source_attempt_id=intent.failed_attempt_id,
+        )
+        if relation is None:
+            raise _corrupt("Cursor SDK successor reconciliation authority is missing")
+        from ai_dev_loop.scheduler.application.cursor_sdk_reconciliation import (
+            authenticate_ready_sdk_reconciliation,
+        )
+
+        rec_intent, reconciliation = authenticate_ready_sdk_reconciliation(
+            store,
+            artifacts,
+            conn,
+            run_id=intent.source_run_id,
+            row=relation,
+        )
+        if reconciliation.outcome != "continuation_ready":
+            raise _corrupt("Cursor SDK successor requires a failed native turn")
+        result_path = str(relation["result_artifact_path"] or "")
+        result_sha = str(relation["result_sha256"] or "")
     if (
-        reconciliation.outcome != "continuation_ready"
-        or rec_intent.source_attempt_id != intent.failed_attempt_id
+        rec_intent.source_attempt_id != intent.failed_attempt_id
         or rec_intent.source_dispatch_id != intent.dispatch_id
         or rec_intent.turn_kind != intent.turn_kind
         or rec_intent.iteration != intent.iteration
         or rec_intent.conversation_owner_run_id != intent.conversation_owner_run_id
         or rec_intent.conversation_key != intent.conversation_key
         or rec_intent.agent_id != intent.agent_id
-        or str(relation["result_artifact_path"] or "") != intent.reconciliation_artifact_path
-        or str(relation["result_sha256"] or "") != intent.reconciliation_artifact_sha256
+        or result_path != intent.reconciliation_artifact_path
+        or result_sha != intent.reconciliation_artifact_sha256
         or rec_intent.reviews_completed != intent.reviews_completed
         or rec_intent.submitted_max_review_iterations != intent.submitted_max_review_iterations
         or rec_intent.effective_review_ceiling != intent.effective_review_ceiling

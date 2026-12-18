@@ -2183,7 +2183,7 @@ def analyze_cursor_recovery_evidence(
                         ordinal=ordinal,
                     )
                 )
-            if state.block_reason_kind != "cursor_failure":
+            if state.block_reason_kind not in {"cursor_failure", "cursor_sdk_preflight_failed"}:
                 return CursorRecoveryAnalysisResult(
                     receipt=receipt(
                         run_id,
@@ -2229,6 +2229,63 @@ def analyze_cursor_recovery_evidence(
                         safe_summary="Owned process or abort reconciliation is not yet resolved.",
                         sequence_id=sequence_id,
                         ordinal=ordinal,
+                    )
+                )
+            if state.block_reason_kind == "cursor_sdk_preflight_failed":
+                from ai_dev_loop.scheduler.application.cursor_sdk_preflight_recovery import (
+                    PreflightRecoveryError,
+                    preflight_unsent_authority,
+                    require_preflight_recovery_idle,
+                )
+
+                try:
+                    require_preflight_recovery_idle(store, conn, state)
+                    preflight_unsent_authority(
+                        store, artifacts, conn, state, verify_current_patch=True
+                    )
+                except PreflightRecoveryError as exc:
+                    return CursorRecoveryAnalysisResult(
+                        receipt=receipt(
+                            run_id,
+                            evidence_status="ineligible"
+                            if exc.code.startswith("ineligible_")
+                            else "corrupt",
+                            turn_kind="correction",
+                            reason_code=exc.code,
+                            safe_summary=str(exc),
+                            sequence_id=sequence_id,
+                            ordinal=ordinal,
+                        )
+                    )
+                except (
+                    KeyError,
+                    ValueError,
+                    ValidationError,
+                    ProtectedArtifactError,
+                    SchedulerContractError,
+                    OSError,
+                ):
+                    return CursorRecoveryAnalysisResult(
+                        receipt=receipt(
+                            run_id,
+                            evidence_status="corrupt",
+                            turn_kind="correction",
+                            reason_code="corrupt_preflight_checkpoint",
+                            safe_summary="Persisted preflight or correction evidence failed authentication.",
+                            sequence_id=sequence_id,
+                            ordinal=ordinal,
+                        )
+                    )
+                return CursorRecoveryAnalysisResult(
+                    receipt=receipt(
+                        run_id,
+                        evidence_status="authenticated",
+                        turn_kind="correction",
+                        reason_code="authenticated_cursor_sdk_preflight_unsent",
+                        safe_summary="Authenticated SDK preflight timeout without send; forced same-agent correction recovery is supported.",
+                        sequence_id=sequence_id,
+                        ordinal=ordinal,
+                        recovery_supported=True,
                     )
                 )
             active = store.get_active_reservation(conn, state.context.repository.worktree_key)

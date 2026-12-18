@@ -1680,12 +1680,14 @@ def test_phase25_7_blocked_abort_manual_disposal_removes_one_root(
     assert still is not None and still["state_kind"] == "aborted"
 
 
+@pytest.mark.parametrize("failure_mode", ["native", "preflight"])
 def test_recovered_sdk_sequence_leaf_checkpoints_then_advances_to_codex_provider(
     git_repo: Path,
     isolated_xdg: Path,
     fake_clis: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    failure_mode: str,
 ) -> None:
     """R-04 acceptance: recovery preserves ordinal, then mixed-provider advancement."""
     del fake_clis
@@ -1704,7 +1706,13 @@ def test_recovered_sdk_sequence_leaf_checkpoints_then_advances_to_codex_provider
     monkeypatch.setenv("FAKE_CODEX_REVIEW_SEQUENCE", "no_findings,no_findings")
     monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_SESSION_ID", implementer_id)
     monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_EDIT_PATH", "codex-final.txt")
-    monkeypatch.setenv("FAKE_CURSOR_SDK_TERMINAL_STATUS", "failed")
+    monkeypatch.setenv(
+        "FAKE_CURSOR_SDK_TERMINAL_STATUS", "failed" if failure_mode == "native" else "finished"
+    )
+    if failure_mode == "preflight":
+        monkeypatch.setenv("FAKE_CODEX_REVIEW_SEQUENCE", "findings,no_findings,no_findings")
+    send_counter = tmp_path / "sequence-send-count"
+    monkeypatch.setenv("FAKE_CURSOR_SDK_SEND_COUNTER", str(send_counter))
     manifest = git_repo / "sdk-recovery-mixed-v4.yaml"
     sdk_cursor = {
         "runtime": "sdk-local",
@@ -1782,8 +1790,14 @@ def test_recovered_sdk_sequence_leaf_checkpoints_then_advances_to_codex_provider
         ),
         preflight_port=OkPreflightPort(),
     )
+    if failure_mode == "preflight":
+        _tick_until_kind(tick, store, source_run, "waiting_for_cursor_fix")
+        monkeypatch.setenv("FAKE_CURSOR_SDK_TURN_PREFLIGHT_FAILURE", "1")
+        monkeypatch.setenv("FAKE_CURSOR_SDK_PREFLIGHT_TIMEOUT", "1")
     source = _tick_until_kind(tick, store, source_run, "blocked")
-    assert source.block_reason_kind == "cursor_failure"  # type: ignore[attr-defined]
+    assert source.block_reason_kind == (
+        "cursor_failure" if failure_mode == "native" else "cursor_sdk_preflight_failed"
+    )  # type: ignore[attr-defined]
     immutable_source = source.model_dump_json()  # type: ignore[attr-defined]
     for _ in range(5):
         tick.run_once()
@@ -1803,8 +1817,14 @@ def test_recovered_sdk_sequence_leaf_checkpoints_then_advances_to_codex_provider
     with store.begin_read() as conn:
         adopted = store.load_validated_sequence_state(conn, prepared.sequence_id)
     assert adopted.current_ordinal == 1 and adopted.current_run_id == successor  # type: ignore[attr-defined]
+    if failure_mode == "preflight":
+        checked_source = analyze_cursor_recovery_evidence(
+            store, ProtectedArtifactStore(artifacts_root), source_run
+        )
+        assert checked_source.receipt.reason_code == "ineligible_sequence_leaf"
 
     monkeypatch.setenv("FAKE_CURSOR_SDK_TERMINAL_STATUS", "finished")
+    monkeypatch.delenv("FAKE_CURSOR_SDK_TURN_PREFLIGHT_FAILURE", raising=False)
     _bind_fake_sdk_run(monkeypatch, artifacts_root, successor)
     final_run = ""
     sequence = None
@@ -1852,6 +1872,8 @@ def test_recovered_sdk_sequence_leaf_checkpoints_then_advances_to_codex_provider
         ).strip()
         == "codex-final.txt"
     )
+
+    assert send_counter.read_text() == "2"
 
 
 def test_reconciled_failure_routes_through_cursor_implementer_retry_and_preserves_identity(

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_serializer, model_validator
 
 from ai_dev_loop.scheduler.domain.common import DomainModel, NonEmptyStr, Sha256Hex
 
@@ -14,8 +15,8 @@ SDK_SUCCESSOR_BASE_PROMPT_REL = "prompts/cursor-sdk-recovery/base.txt"
 SDK_SUCCESSOR_RECORD_REL = "cursor/sdk-recovery/record-v1.json"
 
 
-class CursorSdkReconciliationIntentV1(DomainModel):
-    """Immutable native observation/cancellation authority for one failed turn."""
+class CursorSdkTurnAuthorityV1(DomainModel):
+    """Frozen failed turn identity, inputs, checkpoint and review budget."""
 
     schema_version: Literal[1] = 1
     run_id: NonEmptyStr
@@ -50,7 +51,7 @@ class CursorSdkReconciliationIntentV1(DomainModel):
         return value
 
     @model_validator(mode="after")
-    def capacity_metadata(self) -> CursorSdkReconciliationIntentV1:
+    def capacity_metadata(self) -> CursorSdkTurnAuthorityV1:
         if self.retry_after_seconds is not None and self.failure_class != "capacity":
             raise ValueError("retry_after_seconds requires capacity failure")
         return self
@@ -59,6 +60,31 @@ class CursorSdkReconciliationIntentV1(DomainModel):
         return (
             json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":")) + "\n"
         ).encode("utf-8")
+
+
+class CursorSdkReconciliationIntentV1(CursorSdkTurnAuthorityV1):
+    """Immutable native observation/cancellation authority for one failed turn."""
+
+
+class CursorSdkPreflightUnsentProofV1(CursorSdkTurnAuthorityV1):
+    """Local proof of a terminated preflight timeout; no native reconciliation."""
+
+    proof_kind: Literal["preflight_unsent"] = "preflight_unsent"
+    metadata_path: NonEmptyStr
+    metadata_sha256: Sha256Hex
+    events_path: NonEmptyStr
+    events_sha256: Sha256Hex
+    completion_envelope_sha256: Sha256Hex
+
+    @model_validator(mode="after")
+    def correction_timeout_without_native_run(self) -> CursorSdkPreflightUnsentProofV1:
+        if (
+            self.turn_kind != "correction"
+            or self.failure_class != "timeout"
+            or self.native_run_id is not None
+        ):
+            raise ValueError("preflight proof requires an unsent correction timeout")
+        return self
 
 
 class CursorSdkReconciliationRecordV1(DomainModel):
@@ -274,6 +300,17 @@ class CursorSdkSuccessorIntentV1(DomainModel):
     effective_prompt_path: NonEmptyStr | None = None
     effective_prompt_sha256: Sha256Hex | None = None
     record_sha256: Sha256Hex | None = None
+
+    preflight_unsent: Literal[True] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_intent(
+        self, handler: Callable[[CursorSdkSuccessorIntentV1], dict[str, object]]
+    ) -> dict[str, object]:
+        data = handler(self)
+        if self.preflight_unsent is None:
+            data.pop("preflight_unsent", None)
+        return data
 
     @model_validator(mode="after")
     def recovery_shape(self) -> CursorSdkSuccessorIntentV1:

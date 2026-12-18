@@ -341,7 +341,11 @@ sucesores automaticos desde runs `failed`. Ante un fallo:
 
 - inspecciona `scheduler status` y `scheduler history`;
 - `scheduler cursor-retry <run-id> --check` informa si un `cursor_failure`
-  autenticado admite `--force` (`recovery_supported`);
+  autenticado o una corrección con timeout de preflight SDK sin envío admite
+  `--force` (`recovery_supported`). La segunda ruta exige journal ausente,
+  captura vacía, identidad/reviewer/fix persistidos, staged idéntico al patch
+  revisado, terminación y ausencia de abortos/efectos pendientes. Una reserva
+  ajena o evidencia incompleta se rechaza; no se edita SQLite para reconstruirla;
 - `--force` recupera un turno inicial o una corrección ya terminados, incluido
   un sucesor que volvió a fallar y la hoja bloqueada actual de una secuencia.
   Repetirlo devuelve la relación existente. Una hoja que ya no es la actual se

@@ -129,6 +129,15 @@ a new prompt.
   next-phase flow. A duplicate command returns the existing relation. A new
   replacement of a stale leaf is rejected. Pending publication is not
   dispatchable. No-flag timeout retry is unchanged.
+- Manual `cursor-retry --force` also supports a correction blocked by
+  `cursor_sdk_preflight_failed` with authenticated `timeout`/`preflight`, no
+  dispatch journal, null native run and zero captured events. Reconstruct its
+  admitted SDK/reviewer/fix/staged checkpoint from durable evidence and require
+  the current index to match the recorded patch at recovery. Require termination,
+  no pending effects/aborts and an available or source-owned reservation. Publish
+  the local unsent proof and audit reason; reuse ordinary successor publication
+  and same-ordinal sequence adoption. Never invent native reconciliation or
+  broaden this to initial turns or other preflight failures.
 - A prior process must be confirmed terminated and the reservation retained.
   Abort, uncertain termination, integrity failures, and create-chat timeouts
   must not be bypassed through the timeout-retry command.
