@@ -376,6 +376,19 @@
       ],
       "default": null,
       "title": "Record Sha256"
+    },
+    "preflight_unsent": {
+      "anyOf": [
+        {
+          "const": true,
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Preflight Unsent"
     }
   },
   "required": [

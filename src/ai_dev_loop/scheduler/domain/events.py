@@ -380,6 +380,17 @@ class CursorInitialRecoverySuccessorCreatedEvent(DomainModel):
     failed_attempt_id: NonEmptyStr
     iteration: int
 
+    recovery_reason: Literal["preflight_unsent"] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_recovery_event(
+        self, handler: Callable[[CursorInitialRecoverySuccessorCreatedEvent], dict[str, object]]
+    ) -> dict[str, object]:
+        data = handler(self)
+        if self.recovery_reason is None:
+            data.pop("recovery_reason", None)
+        return data
+
     @field_validator("kind")
     @classmethod
     def kind_is_cursor_initial_recovery_successor_created(cls, value: str) -> str:

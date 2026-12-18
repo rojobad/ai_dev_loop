@@ -172,8 +172,20 @@ def bind_pending_cursor_sequence_intent(
     binding = state.context.sequence
     if binding is None:
         return False
-    if not isinstance(state, BlockedState) or state.block_reason_kind != "cursor_failure":
+    if not isinstance(state, BlockedState) or state.block_reason_kind not in {
+        "cursor_failure",
+        "cursor_sdk_preflight_failed",
+    }:
         raise _conflict("sequence cursor recovery requires a blocked cursor failure")
+    if state.block_reason_kind == "cursor_sdk_preflight_failed":
+        import json
+
+        relation = store.get_cursor_initial_recovery_by_key(conn, recovery_key=recovery_key)
+        if relation is None:
+            raise _corrupt("preflight sequence recovery requires an SDK successor relation")
+        authority = json.loads(str(relation["intent_payload"]))
+        if authority.get("schema_version") != 3 or authority.get("preflight_unsent") is not True:
+            raise _corrupt("preflight sequence recovery requires unsent SDK authority")
     from ai_dev_loop.scheduler.application.sequence_review_recovery import (
         find_blocked_sequence_for_run,
     )
