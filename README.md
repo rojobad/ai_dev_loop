@@ -106,6 +106,73 @@ Reviewer B is created once at the first review boundary and resumed exactly on
 later corrections. Never use `--last` or pass a pre-existing reviewer session ID
 at submit time.
 
+## Docker tests for reviewer B on Beelink
+
+CryptoSentinel uses a host-local Codex profile so reviewer B can run Docker
+Compose tests on the first review and after a correction. The reviewer selects
+tests from the staged changes and the project's instructions. The global Codex
+configuration, implementer and Services-Core keep their existing settings.
+
+**Use only on a trusted host and repository.** The scheduler still passes
+`--sandbox workspace-write`, but this profile enables general network access.
+The scheduler user already has access to the Docker socket. On Beelink, access
+to the [Docker daemon grants root-level privileges](https://docs.docker.com/engine/install/linux-postinstall/).
+The reviewer must leave the worktree and index unchanged.
+
+1. Save the following profile as `~/.codex/ai-dev-loop-reviewer.config.toml`
+   with mode `0600`.
+
+   ```toml
+   sandbox_mode = "workspace-write"
+
+   [sandbox_workspace_write]
+   network_access = true
+   ```
+
+2. Save this wrapper as `~/.local/bin/ai-dev-loop-reviewer` with mode `0700`.
+   Point `codex` at the real CLI. Both review commands use the same output
+   schema, so the wrapper inserts the profile before any `resume` subcommand
+   and preserves the scheduler's exact session ID. Other calls pass through.
+
+   ```sh
+   #!/bin/sh
+   set -eu
+   codex="$HOME/.local/bin/codex"
+   if [ "${1-}" = exec ]; then
+       prev=
+       for arg do
+           if [ "$prev" = --output-schema ] && [ "${arg##*/}" = codex-review-result-v1.json ]; then
+               shift
+               exec "$codex" exec --profile ai-dev-loop-reviewer "$@"
+           fi
+           prev=$arg
+       done
+   fi
+   exec "$codex" "$@"
+   ```
+
+3. Set `codex.command` to the wrapper's absolute path in the local Beelink
+   template `~/.config/domotic-dev/ai-dev-loop-crypto-sentinel.yaml` and its
+   worktree copy `.beelink/ai_dev_loop.yaml`. Keep the versioned YAML portable.
+   To roll back, restore `codex.command` to `codex` in both local files. The
+   [scheduler freezes the executable at submission](docs/referencia/configuracion.md#codex).
+   Keep the wrapper and profile available until runs that reference them finish.
+
+**Verified on Beelink with Codex CLI 0.179.0.** In a disposable repository,
+the first review ran pytest in Docker and caught a seeded failure (one failed,
+one passed). After Cursor corrected it, the same reviewer session resumed and
+both tests passed. The staged diff stayed unchanged during each review.
+
+### TODO for future phases
+
+- [ ] Add an optional reviewer profile to the scheduler so operators can retire
+      the wrapper. Freeze it at submission and apply it only to reviewer B.
+- [ ] Cover initial review, exact-session resume and retries in regression
+      tests. Verify that implementer commands and capacity probes stay unchanged.
+- [ ] Automate the two-round Docker check as an opt-in integration test.
+      Distinguish socket access failures (`blocked_environment`) from failing
+      assertions (`failed`) and verify that each review preserves the staged diff.
+
 ## Validation Commands
 
 ```bash
