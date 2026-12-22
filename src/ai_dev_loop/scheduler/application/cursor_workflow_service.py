@@ -34,7 +34,10 @@ from ai_dev_loop.scheduler.application.scheduler_preflight import (
     SchedulerPreflightPort,
     SchedulerPreflightResult,
 )
-from ai_dev_loop.scheduler.application.tick_fencing import tick_lease_is_active
+from ai_dev_loop.scheduler.application.tick_fencing import (
+    parse_utc_instant,
+    tick_lease_is_active,
+)
 from ai_dev_loop.scheduler.domain.codex_contract import (
     BOOTSTRAP_CODEX_IMPLEMENTER_EFFECT_ID,
     BOOTSTRAP_CODEX_IMPLEMENTER_EFFECT_KIND,
@@ -131,7 +134,9 @@ class CursorWorkflowService:
         self._event_id_factory = event_id_factory or (lambda: f"evt-{secrets.token_hex(16)}")
         self._dispatch_id_factory = dispatch_id_factory or (lambda: f"fx-{secrets.token_hex(16)}")
         self._timer_id_factory = timer_id_factory or (lambda: f"tmr-{secrets.token_hex(16)}")
-        self._preflight_port = preflight_port or DefaultSchedulerPreflightPort()
+        self._preflight_port = preflight_port or DefaultSchedulerPreflightPort(
+            now_factory=self._now_factory,
+        )
 
     def _capacity_wait_is_correction(
         self,
@@ -399,12 +404,19 @@ class CursorWorkflowService:
             if not isinstance(state, AdmittedState):
                 return TickRunReceipt(run_id=run_id, action="preflight_state_changed")
             context = state.context
+            lease_row = self.store.get_tick_lease_row(conn)
+            lease_expires_at = (
+                parse_utc_instant(str(lease_row["expires_at"]))
+                if lease_row["expires_at"] is not None
+                else None
+            )
         try:
             result = self._preflight_port.run(
                 run_id=run_id,
                 context=context,
                 artifacts=self.artifacts,
                 state=state,
+                lease_expires_at=lease_expires_at,
             )
         except (ValidationError, ProtectedArtifactError, CursorEvidenceError) as exc:
             result = SchedulerPreflightResult(
@@ -425,6 +437,8 @@ class CursorWorkflowService:
             state, version, _ = self.store.load_validated_snapshot(conn, run_id)
             if not isinstance(state, AdmittedState):
                 return TickRunReceipt(run_id=run_id, action="preflight_state_changed")
+            if result.deferred:
+                return TickRunReceipt(run_id=run_id, action="preflight_deferred")
             if not result.ok:
                 blocked_event = PreflightBlockedEvent(
                     run_id=run_id,

@@ -27,8 +27,11 @@ from ai_dev_loop.process import (
 )
 from ai_dev_loop.scheduler.application.codex_subprocess_env import sanitize_codex_subprocess_env
 from ai_dev_loop.scheduler.domain.codex_contract import (
+    CODEX_CAPACITY_HANDSHAKE_DRAIN_SECONDS,
+    CODEX_CAPACITY_PROBE_CLEANUP_BUDGET_SECONDS,
     CODEX_CAPACITY_PROBE_JSON_LINE_MAX_BYTES,
     CODEX_CAPACITY_PROBE_JSON_MAX_NESTING_DEPTH,
+    CODEX_CAPACITY_PROBE_SIGTERM_WAIT_SECONDS,
     CODEX_CAPACITY_PROBE_STDERR_MAX_BYTES,
     CODEX_CAPACITY_PROBE_STDOUT_MAX_BYTES,
     CODEX_CAPACITY_PROBE_TIMEOUT_SECONDS,
@@ -71,6 +74,14 @@ class CodexCapacityObservation:
     status: CodexCapacityStatus
     reason: CodexCapacityReason | None = None
     limits: tuple[CodexCapacityLimitDiagnostic, ...] = ()
+
+
+@dataclass(frozen=True)
+class CodexAppServerHandshakeResult:
+    """Transport handshake outcome. Success is not a quota or capacity reading."""
+
+    ok: bool
+    reason: CodexCapacityReason | None = None
 
 
 class CodexCapacityProbePort(Protocol):
@@ -380,6 +391,7 @@ class _ProbeExchangeTracker:
     limits_seen: bool = False
     outbound_complete: bool = False
     output_limit_exceeded: bool = False
+    handshake_only: bool = False
 
     @property
     def protocol_error(self) -> bool:
@@ -451,6 +463,9 @@ class _ProbeExchangeTracker:
                 return
             self.init_seen = True
             self.phase = _ProbeExchangePhase.AWAITING_LIMITS
+            return
+        if self.handshake_only:
+            self._mark_protocol_error()
             return
         if _jsonrpc_response_id_matches(request_id, self.limits_id):
             if not self.outbound_complete or not self.init_seen or self.limits_seen:
@@ -549,6 +564,14 @@ def build_capacity_probe_stdin(*, init_id: int, limits_id: int) -> str:
     return (init_line + initialized_line + limits_line).decode("utf-8")
 
 
+def build_handshake_lines(*, init_id: int) -> tuple[bytes, bytes]:
+    init_line, initialized_line, _limits_line = build_capacity_probe_lines(
+        init_id=init_id,
+        limits_id=2,
+    )
+    return init_line, initialized_line
+
+
 @dataclass(frozen=True)
 class _InteractiveProbeResult:
     stdout: str
@@ -561,12 +584,36 @@ class _InteractiveProbeResult:
     premature_eof: bool
     protocol_error: bool
     cleanup_failed: bool = False
+    write_failed: bool = False
+    handshake_complete: bool = False
+    exited_before_cleanup: bool = False
 
 
 def _close_pipe(pipe: Any) -> None:
     if pipe is not None:
         with contextlib.suppress(OSError):
             pipe.close()
+
+
+def _poll_handshake_exit(
+    proc: subprocess.Popen[Any],
+    *,
+    stdout_eof: bool,
+    stderr_eof: bool,
+) -> bool:
+    """Return True when the handshake process has already exited.
+
+    Closed pipes can precede waitpid; a short wait preserves spontaneous
+    non-zero classification without delaying a still-open persistent server.
+    """
+
+    if proc.poll() is not None:
+        return True
+    if stdout_eof and stderr_eof:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=CODEX_CAPACITY_PROBE_SIGTERM_WAIT_SECONDS)
+        return proc.poll() is not None
+    return False
 
 
 def _process_group_is_alive(pgid: int) -> bool:
@@ -611,7 +658,12 @@ def _reap_probe_process(
     deadline: float,
     pgid: int | None = None,
 ) -> bool:
-    reap_deadline = time.monotonic() + 1.0
+    del deadline  # Cleanup uses its own budget so a future transport deadline cannot skip SIGKILL.
+    reap_deadline = time.monotonic() + CODEX_CAPACITY_PROBE_CLEANUP_BUDGET_SECONDS
+    term_wait_deadline = min(
+        reap_deadline,
+        time.monotonic() + CODEX_CAPACITY_PROBE_SIGTERM_WAIT_SECONDS,
+    )
 
     if pgid is not None:
         _signal_process_group(pgid, sig=signal.SIGTERM)
@@ -619,7 +671,7 @@ def _reap_probe_process(
         with contextlib.suppress(ProcessLookupError, OSError):
             _terminate_process_group(proc)
 
-    initial_wait = min(deadline, reap_deadline) - time.monotonic()
+    initial_wait = term_wait_deadline - time.monotonic()
     if initial_wait > 0 and proc.poll() is None:
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=initial_wait)
@@ -672,6 +724,61 @@ def _finalize_exchange_on_process_exit(
     return False, True
 
 
+def _drain_available_handshake_output(
+    proc: subprocess.Popen[Any],
+    *,
+    tracker: _ProbeExchangeTracker,
+    stdout_capture: _BoundedTextCapture,
+    stderr_capture: _BoundedTextCapture,
+    stdout_eof: bool,
+    stderr_eof: bool,
+    deadline: float,
+) -> tuple[bool, bool, bool, bool]:
+    """Drain currently available handshake output within a fixed drain window.
+
+    Returns stdout_eof, stderr_eof, output_limit, protocol_error.
+    """
+
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    output_limit = False
+    protocol_error = False
+    drain_deadline = min(deadline, time.monotonic() + CODEX_CAPACITY_HANDSHAKE_DRAIN_SECONDS)
+    while time.monotonic() < drain_deadline:
+        if stdout_eof and stderr_eof:
+            break
+        read_fds: list[int] = []
+        if not stdout_eof:
+            read_fds.append(proc.stdout.fileno())
+        if not stderr_eof:
+            read_fds.append(proc.stderr.fileno())
+        if not read_fds:
+            break
+        remaining = min(0.05, max(0.0, drain_deadline - time.monotonic()))
+        ready, _, _ = select.select(read_fds, [], read_fds, remaining)
+        if not ready:
+            continue
+        for fd in ready:
+            if fd == proc.stdout.fileno() and not stdout_eof:
+                piece, stdout_eof = _read_nonblocking(fd)
+                stdout_capture.append(piece, drain_after_limit=True)
+                if stdout_capture.truncated:
+                    return stdout_eof, stderr_eof, True, protocol_error
+                if piece and tracker.feed_bytes(piece):
+                    return stdout_eof, stderr_eof, True, protocol_error
+                if tracker.protocol_error:
+                    protocol_error = True
+                    return stdout_eof, stderr_eof, output_limit, True
+            elif fd == proc.stderr.fileno() and not stderr_eof:
+                piece, stderr_eof = _read_nonblocking(fd)
+                stderr_capture.append(piece, drain_after_limit=True)
+                if stderr_capture.truncated:
+                    return stdout_eof, stderr_eof, True, protocol_error
+        if output_limit or protocol_error:
+            break
+    return stdout_eof, stderr_eof, output_limit, protocol_error
+
+
 def _run_interactive_capacity_probe(
     args: list[str],
     *,
@@ -681,8 +788,9 @@ def _run_interactive_capacity_probe(
     env: Mapping[str, str],
     max_stdout_bytes: int,
     max_stderr_bytes: int,
+    handshake_only: bool = False,
 ) -> _InteractiveProbeResult:
-    """Exchange initialize/initialized/limits over a persistent stdio transport."""
+    """Exchange initialize/initialized[/limits] over a persistent stdio transport."""
 
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
@@ -695,10 +803,17 @@ def _run_interactive_capacity_probe(
     protocol_error = False
     output_limit = False
     cleanup_failed = False
+    write_failed = False
+    handshake_complete = False
+    exited_before_cleanup = False
 
     proc: subprocess.Popen[Any] | None = None
     proc_pgid: int | None = None
-    tracker = _ProbeExchangeTracker(init_id=init_id, limits_id=limits_id)
+    tracker = _ProbeExchangeTracker(
+        init_id=init_id,
+        limits_id=limits_id,
+        handshake_only=handshake_only,
+    )
     init_line, initialized_line, limits_line = build_capacity_probe_lines(
         init_id=init_id,
         limits_id=limits_id,
@@ -710,6 +825,7 @@ def _run_interactive_capacity_probe(
     stderr_eof = False
     draining = False
     follow_up_sent = False
+    initialized_written = False
     tracker_feed_enabled = True
 
     try:
@@ -740,6 +856,21 @@ def _run_interactive_capacity_probe(
                 break
 
             if _exchange_finished(proc, stdout_eof=stdout_eof, stderr_eof=stderr_eof):
+                if handshake_only:
+                    if output_limit or tracker.output_limit_exceeded:
+                        output_limit = True
+                        break
+                    _flush_probe_line_buffer(tracker)
+                    exited_before_cleanup = True
+                    if tracker.protocol_error:
+                        protocol_error = True
+                    elif not (tracker.init_seen and initialized_written):
+                        premature_eof = True
+                    elif proc.returncode not in {0, None}:
+                        handshake_complete = False
+                    else:
+                        handshake_complete = True
+                    break
                 protocol_hit, eof_hit = _finalize_exchange_on_process_exit(
                     tracker,
                     output_limit=output_limit,
@@ -763,12 +894,57 @@ def _run_interactive_capacity_probe(
                 break
 
             if tracker.init_seen and not follow_up_sent:
-                outbound = initialized_line + limits_line
+                outbound = initialized_line if handshake_only else initialized_line + limits_line
                 stdin_offset = 0
                 follow_up_sent = True
 
             if follow_up_sent and stdin_offset >= len(outbound):
                 tracker.outbound_complete = True
+                initialized_written = True
+
+            if (
+                handshake_only
+                and initialized_written
+                and tracker.init_seen
+                and not protocol_error
+                and not output_limit
+            ):
+                if not stdin_closed:
+                    _close_pipe(proc.stdin)
+                    stdin_closed = True
+                stdout_eof, stderr_eof, drain_limit, drain_protocol = (
+                    _drain_available_handshake_output(
+                        proc,
+                        tracker=tracker,
+                        stdout_capture=stdout_capture,
+                        stderr_capture=stderr_capture,
+                        stdout_eof=stdout_eof,
+                        stderr_eof=stderr_eof,
+                        deadline=deadline,
+                    )
+                )
+                if drain_limit:
+                    output_limit = True
+                    break
+                _flush_probe_line_buffer(tracker)
+                if drain_protocol or tracker.protocol_error:
+                    protocol_error = True
+                    break
+                if tracker.output_limit_exceeded:
+                    output_limit = True
+                    break
+                exited_before_cleanup = _poll_handshake_exit(
+                    proc,
+                    stdout_eof=stdout_eof,
+                    stderr_eof=stderr_eof,
+                )
+                if exited_before_cleanup and proc.returncode not in {0, None}:
+                    break
+                if not tracker.init_seen or not initialized_written:
+                    premature_eof = True
+                    break
+                handshake_complete = True
+                break
 
             if tracker.phase == _ProbeExchangePhase.DRAINING and not draining:
                 _close_pipe(proc.stdin)
@@ -779,8 +955,56 @@ def _run_interactive_capacity_probe(
                 stdin_offset, pipe_closed = _write_nonblocking(stdin_fd, outbound, stdin_offset)
                 if pipe_closed:
                     stdin_closed = True
+                    if handshake_only and stdin_offset < len(outbound):
+                        write_failed = True
+                        break
                 if follow_up_sent and stdin_offset >= len(outbound):
                     tracker.outbound_complete = True
+                    initialized_written = True
+
+            if (
+                handshake_only
+                and initialized_written
+                and tracker.init_seen
+                and not protocol_error
+                and not output_limit
+            ):
+                if not stdin_closed:
+                    _close_pipe(proc.stdin)
+                    stdin_closed = True
+                stdout_eof, stderr_eof, drain_limit, drain_protocol = (
+                    _drain_available_handshake_output(
+                        proc,
+                        tracker=tracker,
+                        stdout_capture=stdout_capture,
+                        stderr_capture=stderr_capture,
+                        stdout_eof=stdout_eof,
+                        stderr_eof=stderr_eof,
+                        deadline=deadline,
+                    )
+                )
+                if drain_limit:
+                    output_limit = True
+                    break
+                _flush_probe_line_buffer(tracker)
+                if drain_protocol or tracker.protocol_error:
+                    protocol_error = True
+                    break
+                if tracker.output_limit_exceeded:
+                    output_limit = True
+                    break
+                exited_before_cleanup = _poll_handshake_exit(
+                    proc,
+                    stdout_eof=stdout_eof,
+                    stderr_eof=stderr_eof,
+                )
+                if exited_before_cleanup and proc.returncode not in {0, None}:
+                    break
+                if not tracker.init_seen or not initialized_written:
+                    premature_eof = True
+                    break
+                handshake_complete = True
+                break
 
             read_fds: list[int] = []
             if not stdout_eof:
@@ -836,10 +1060,34 @@ def _run_interactive_capacity_probe(
             output_limit = True
         if tracker.protocol_error and not output_limit:
             protocol_error = True
+        if handshake_only:
+            _flush_probe_line_buffer(tracker)
+            if tracker.protocol_error and not output_limit:
+                protocol_error = True
+            if tracker.output_limit_exceeded:
+                output_limit = True
+            if proc is not None and _poll_handshake_exit(
+                proc,
+                stdout_eof=stdout_eof,
+                stderr_eof=stderr_eof,
+            ):
+                exited_before_cleanup = True
+            if (
+                handshake_complete
+                and exited_before_cleanup
+                and proc is not None
+                and proc.returncode not in {0, None}
+            ):
+                handshake_complete = False
+            if output_limit or protocol_error or timed_out or premature_eof or write_failed:
+                handshake_complete = False
     except (AiDevLoopError, OSError, ValueError, RecursionError, OverflowError):
         protocol_error = True
+        handshake_complete = False
     finally:
         if proc is not None:
+            if proc.poll() is not None:
+                exited_before_cleanup = True
             cleanup_failed = not _reap_probe_process(proc, deadline=deadline, pgid=proc_pgid)
 
     returncode = 1
@@ -859,7 +1107,35 @@ def _run_interactive_capacity_probe(
         premature_eof=premature_eof,
         protocol_error=protocol_error,
         cleanup_failed=cleanup_failed,
+        write_failed=write_failed,
+        handshake_complete=handshake_complete and not cleanup_failed,
+        exited_before_cleanup=exited_before_cleanup,
     )
+
+
+def classify_app_server_handshake(
+    result: _InteractiveProbeResult,
+) -> CodexAppServerHandshakeResult:
+    if result.cleanup_failed:
+        return CodexAppServerHandshakeResult(ok=False, reason=CodexCapacityReason.CLEANUP_FAILURE)
+    if result.output_limit:
+        return CodexAppServerHandshakeResult(ok=False, reason=CodexCapacityReason.OUTPUT_LIMIT)
+    if result.protocol_error:
+        return CodexAppServerHandshakeResult(ok=False, reason=CodexCapacityReason.PROTOCOL_ERROR)
+    if result.timed_out:
+        return CodexAppServerHandshakeResult(ok=False, reason=CodexCapacityReason.TIMEOUT)
+    if result.write_failed:
+        return CodexAppServerHandshakeResult(ok=False, reason=CodexCapacityReason.PROCESS_FAILURE)
+    if result.premature_eof:
+        return CodexAppServerHandshakeResult(ok=False, reason=CodexCapacityReason.PREMATURE_EOF)
+    if result.exited_before_cleanup and result.returncode != 0:
+        return CodexAppServerHandshakeResult(ok=False, reason=CodexCapacityReason.PROCESS_FAILURE)
+    if not result.handshake_complete:
+        return CodexAppServerHandshakeResult(
+            ok=False,
+            reason=CodexCapacityReason.MALFORMED_RESPONSE,
+        )
+    return CodexAppServerHandshakeResult(ok=True, reason=CodexCapacityReason.RESPONSE_RECEIVED)
 
 
 class CodexAppServerCapacityProbe:
@@ -959,6 +1235,32 @@ class CodexAppServerCapacityProbe:
                 reason=CodexCapacityReason.PROTOCOL_ERROR,
             )
 
+    def handshake(self, codex_command: str) -> CodexAppServerHandshakeResult:
+        init_id = 1
+        args = [codex_command, "app-server", "--stdio"]
+        try:
+            env = dict(self._env_factory())
+            result = _run_interactive_capacity_probe(
+                args,
+                init_id=init_id,
+                limits_id=2,
+                timeout_seconds=self._timeout_seconds,
+                env=env,
+                max_stdout_bytes=self._max_stdout_bytes,
+                max_stderr_bytes=self._max_stderr_bytes,
+                handshake_only=True,
+            )
+        except (AiDevLoopError, OSError, ValueError, RecursionError, OverflowError):
+            return CodexAppServerHandshakeResult(
+                ok=False,
+                reason=CodexCapacityReason.PROCESS_FAILURE,
+            )
+        return classify_app_server_handshake(result)
+
 
 def default_capacity_probe() -> CodexCapacityProbePort:
+    return CodexAppServerCapacityProbe()
+
+
+def default_app_server_handshake() -> CodexAppServerCapacityProbe:
     return CodexAppServerCapacityProbe()

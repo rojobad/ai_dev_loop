@@ -41,6 +41,7 @@ from ai_dev_loop.scheduler.application.tick_fencing import (
     tick_lease_is_active,
 )
 from ai_dev_loop.scheduler.domain.admission_contract import ADMISSION_STATUS_ARTIFACT
+from ai_dev_loop.scheduler.domain.effects import SYNTHETIC_SELF_TEST_EFFECT_KIND
 from ai_dev_loop.scheduler.domain.events import (
     SyntheticEffectCompletedEvent,
     TickStaleRejectedEvent,
@@ -1068,7 +1069,11 @@ class TickService:
             state, version, _ = self.store.load_validated_snapshot(conn, run_id)
             if not isinstance(state, AdmittedState):
                 return None
-            effects = self.store.list_eligible_effects(conn, run_id=run_id, now=now)
+            effects = [
+                row
+                for row in self.store.list_eligible_effects(conn, run_id=run_id, now=now)
+                if str(row["effect_kind"]) == SYNTHETIC_SELF_TEST_EFFECT_KIND
+            ]
             if not effects:
                 return None
             dispatch_row = effects[0]
