@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -18,12 +21,22 @@ from ai_dev_loop.runners.probes import (
     probe_version,
     require_probe_success,
 )
+from ai_dev_loop.scheduler.application.codex_capacity_probe import (
+    CodexAppServerCapacityProbe,
+    CodexAppServerHandshakeResult,
+)
 from ai_dev_loop.scheduler.application.cursor_evidence import (
     frozen_repository_identity,
     validate_frozen_repository_identity,
 )
 from ai_dev_loop.scheduler.application.cursor_runtime_policy import require_supported_context
 from ai_dev_loop.scheduler.application.scheduler_checkpoint import checkpoint_from_state
+from ai_dev_loop.scheduler.domain.codex_contract import (
+    CODEX_CAPACITY_PROBE_CLEANUP_BUDGET_SECONDS,
+    CODEX_CAPACITY_PROBE_TIMEOUT_SECONDS,
+    CODEX_PREFLIGHT_HANDSHAKE_BUDGET_SECONDS,
+    CODEX_PREFLIGHT_LEASE_TRANSITION_HEADROOM_SECONDS,
+)
 from ai_dev_loop.scheduler.domain.state import (
     AdmittedRunCheckpoint,
     CursorSdkBinding,
@@ -38,12 +51,15 @@ from ai_dev_loop.scheduler.infrastructure.protected_artifacts import (
 )
 from ai_dev_loop.state import sha256_file
 
+_HANDSHAKE_FAILURE_SUMMARY_MAX = 240
+
 
 @dataclass(frozen=True)
 class SchedulerPreflightResult:
     ok: bool
     failure_kind: str | None = None
     failure_summary: str | None = None
+    deferred: bool = False
 
 
 class SchedulerPreflightPort(Protocol):
@@ -54,6 +70,7 @@ class SchedulerPreflightPort(Protocol):
         context: SubmittedRunContext,
         artifacts: ProtectedArtifactStore,
         state: object | None = None,
+        lease_expires_at: datetime | None = None,
     ) -> SchedulerPreflightResult: ...
 
 
@@ -198,6 +215,108 @@ def _codex_implementer_compatibility(
     return results
 
 
+def _codex_handshake_targets(
+    context: SubmittedRunContext,
+    *,
+    provider: str,
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Return distinct frozen Codex commands and the roles that use each one."""
+
+    ordered: list[tuple[str, list[str]]] = []
+    index_by_command: dict[str, int] = {}
+
+    def add(command: str, role: str) -> None:
+        existing = index_by_command.get(command)
+        if existing is None:
+            index_by_command[command] = len(ordered)
+            ordered.append((command, [role]))
+            return
+        roles = ordered[existing][1]
+        if role not in roles:
+            roles.append(role)
+
+    if provider == "codex":
+        implementer = context.implementer
+        if implementer is None or implementer.command is None:
+            raise ValidationError("codex implementer binding is incomplete")
+        add(implementer.command, "implementer")
+    add(context.codex.command, "reviewer")
+    return [(command, tuple(roles)) for command, roles in ordered]
+
+
+def _handshake_failure_summary(
+    roles: tuple[str, ...], result: CodexAppServerHandshakeResult
+) -> str:
+    role_label = " and ".join(roles)
+    reason = result.reason.value if result.reason is not None else "unknown"
+    summary = f"Codex {role_label} app-server --stdio handshake failed: {reason}"
+    return summary[:_HANDSHAKE_FAILURE_SUMMARY_MAX]
+
+
+def _remaining_lease_seconds(
+    lease_expires_at: datetime | None,
+    *,
+    now_factory: Callable[[], datetime],
+) -> float | None:
+    if lease_expires_at is None:
+        return None
+    expires = lease_expires_at
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    now = now_factory()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
+    return (expires - now).total_seconds()
+
+
+def _handshake_budget_deferred() -> SchedulerPreflightResult:
+    return SchedulerPreflightResult(ok=False, deferred=True)
+
+
+def _validate_codex_app_server_handshakes(
+    context: SubmittedRunContext,
+    *,
+    provider: str,
+    handshake_probe: CodexAppServerCapacityProbe | None = None,
+    lease_expires_at: datetime | None = None,
+    now_factory: Callable[[], datetime] | None = None,
+) -> SchedulerPreflightResult | None:
+    clock = now_factory or (lambda: datetime.now(UTC))
+    targets = _codex_handshake_targets(context, provider=provider)
+    remaining_lease = _remaining_lease_seconds(lease_expires_at, now_factory=clock)
+    if remaining_lease is None:
+        handshake_budget = CODEX_PREFLIGHT_HANDSHAKE_BUDGET_SECONDS
+    else:
+        handshake_budget = remaining_lease - CODEX_PREFLIGHT_LEASE_TRANSITION_HEADROOM_SECONDS
+    budget_deadline = time.monotonic() + max(0.0, handshake_budget)
+    for command, roles in targets:
+        remaining_budget = budget_deadline - time.monotonic()
+        remaining_lease = _remaining_lease_seconds(lease_expires_at, now_factory=clock)
+        transport_timeout = min(
+            CODEX_CAPACITY_PROBE_TIMEOUT_SECONDS,
+            remaining_budget - CODEX_CAPACITY_PROBE_CLEANUP_BUDGET_SECONDS,
+        )
+        if remaining_lease is not None:
+            transport_timeout = min(
+                transport_timeout,
+                remaining_lease
+                - CODEX_PREFLIGHT_LEASE_TRANSITION_HEADROOM_SECONDS
+                - CODEX_CAPACITY_PROBE_CLEANUP_BUDGET_SECONDS,
+            )
+        if transport_timeout <= 0:
+            return _handshake_budget_deferred()
+        probe = handshake_probe or CodexAppServerCapacityProbe(timeout_seconds=transport_timeout)
+        result = probe.handshake(command)
+        if result.ok:
+            continue
+        return SchedulerPreflightResult(
+            ok=False,
+            failure_kind="preflight_validation_failed",
+            failure_summary=_handshake_failure_summary(roles, result),
+        )
+    return None
+
+
 def _compatibility_failure(
     compat: list[ModelCompatibilityResult],
     *,
@@ -245,6 +364,8 @@ def run_scheduler_preflight(
     artifacts: ProtectedArtifactStore,
     checkpoint: AdmittedRunCheckpoint | None = None,
     state: object | None = None,
+    lease_expires_at: datetime | None = None,
+    now_factory: Callable[[], datetime] | None = None,
 ) -> SchedulerPreflightResult:
     repo_root = Path(context.repository.root)
     if checkpoint is None and state is not None:
@@ -308,6 +429,14 @@ def run_scheduler_preflight(
         failure = _compatibility_failure(compat, reject_probe_failure=provider == "codex")
         if failure is not None:
             return failure
+        handshake_failure = _validate_codex_app_server_handshakes(
+            context,
+            provider=provider,
+            lease_expires_at=lease_expires_at,
+            now_factory=now_factory,
+        )
+        if handshake_failure is not None:
+            return handshake_failure
     except ValidationError as exc:
         return SchedulerPreflightResult(
             ok=False,
@@ -330,6 +459,13 @@ def run_scheduler_preflight(
 
 
 class DefaultSchedulerPreflightPort:
+    def __init__(
+        self,
+        *,
+        now_factory: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._now_factory = now_factory
+
     def run(
         self,
         *,
@@ -337,10 +473,13 @@ class DefaultSchedulerPreflightPort:
         context: SubmittedRunContext,
         artifacts: ProtectedArtifactStore,
         state: object | None = None,
+        lease_expires_at: datetime | None = None,
     ) -> SchedulerPreflightResult:
         return run_scheduler_preflight(
             run_id=run_id,
             context=context,
             artifacts=artifacts,
             state=state,
+            lease_expires_at=lease_expires_at,
+            now_factory=self._now_factory,
         )

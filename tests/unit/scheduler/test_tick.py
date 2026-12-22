@@ -111,7 +111,9 @@ class OkPreflightPort:
         context: object,
         artifacts: ProtectedArtifactStore,
         state: object | None = None,
+        lease_expires_at: object | None = None,
     ) -> SchedulerPreflightResult:
+        del lease_expires_at
         return SchedulerPreflightResult(ok=True)
 
 

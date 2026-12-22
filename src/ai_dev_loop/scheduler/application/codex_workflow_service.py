@@ -112,6 +112,16 @@ from ai_dev_loop.scheduler.infrastructure.protected_artifacts import (
 from ai_dev_loop.scheduler.infrastructure.sqlite_store import SqliteSchedulerStore
 from ai_dev_loop.state import sha256_file, utc_now
 
+_CAPACITY_UNAVAILABLE_DETAIL_MAX = 80
+
+
+def _capacity_unavailable_detail(
+    role: Literal["implementer", "reviewer"],
+    observation: CodexCapacityObservation,
+) -> str:
+    reason = observation.reason.value if observation.reason is not None else "unknown"
+    return f"role={role} reason={reason}"[:_CAPACITY_UNAVAILABLE_DETAIL_MAX]
+
 
 class CodexWorkflowService:
     def __init__(
@@ -228,7 +238,11 @@ class CodexWorkflowService:
         if observation.status == CodexCapacityStatus.EXHAUSTED:
             return TickRunReceipt(run_id=run_id, action="codex_capacity_exhausted")
         if observation.status == CodexCapacityStatus.UNAVAILABLE:
-            return TickRunReceipt(run_id=run_id, action="codex_capacity_probe_unavailable")
+            return TickRunReceipt(
+                run_id=run_id,
+                action="codex_capacity_probe_unavailable",
+                detail=_capacity_unavailable_detail(capacity_role, observation),
+            )
 
         event = CodexCapacityAvailableEvent(
             run_id=run_id,

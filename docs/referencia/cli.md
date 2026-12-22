@@ -24,7 +24,7 @@ protegidos son la autoridad; los `state.json` del motor anterior son históricos
 | --- | --- |
 | Submit / preparación de secuencia | Congela plan, prompt, configuración y modelos; no invoca agentes ni Git. |
 | Start | Registra autorización; la ejecución progresa mediante ticks. |
-| Admisión del primer tick elegible | Verifica identidad, entradas y baseline según la política congelada, antes del trabajo de agentes. |
+| Admisión del primer tick elegible | Verifica identidad, entradas, baseline y el handshake `app-server --stdio` de cada comando Codex congelado, antes del trabajo de agentes. |
 | Turno Cursor completado | Normaliza staging y conserva el snapshot que revisará Codex. |
 | Primera revisión | Crea reviewer B con `codex exec` y registra su identidad exacta. |
 | Revisiones y reintentos posteriores | Reanuda el B autenticado con `codex exec resume`. |
@@ -37,6 +37,54 @@ selecciona una sesión mediante `--last`.
 La admisión no es una exigencia continua de worktree limpio durante el trabajo
 de los agentes. Permanecen las comprobaciones implementadas de identidad,
 reservas, entradas inmutables y artefactos revisados en sus respectivos límites.
+
+El preflight Codex usa el comando congelado de cada rol. Un run Cursor SDK
+valida solo el reviewer. Un run Codex valida implementer y reviewer; si ambos
+roles congelaron el mismo ejecutable, el handshake se hace una vez y un fallo
+nombra ambos roles. Cada comando se lanza como
+`<comando-congelado> app-server --stdio` con el entorno sanitizado de
+subprocesos Codex de ese rol. El handshake envía `initialize`, acepta la
+respuesta correlacionada, escribe `initialized` por completo y cierra. El
+preflight omite `account/rateLimits/read` e inferencia: establece compatibilidad
+de transporte. Un wrapper estricto debe reenviar estas invocaciones del
+comando congelado:
+
+```text
+login status
+--version
+debug models
+debug models --bundled
+app-server --stdio
+exec --cd <repo> --sandbox workspace-write -c approval_policy="never" ...
+exec --cd <repo> --sandbox workspace-write -c approval_policy="never" resume ...
+exec --cd <repo> --sandbox workspace-write ...
+exec --cd <repo> --sandbox workspace-write resume ...
+```
+
+Las opciones raiz van entre `exec` y `resume`. El implementer usa
+`exec --cd <repo> --sandbox workspace-write -c 'approval_policy="never"'`
+tanto en el bootstrap como en el resume; `--model` y
+`-c model_reasoning_effort=...` van despues en el bootstrap, y `resume`,
+`--model`, el esfuerzo, el session id y `-` van despues de esa opcion raiz
+en el resume. El reviewer usa `exec --cd <repo> --sandbox workspace-write`
+en el bootstrap y `exec --cd <repo> --sandbox workspace-write resume` en
+el resume, sin `approval_policy`. En ambos resumes, `--model`,
+`-c model_reasoning_effort=...` y el session id van despues de `resume`.
+
+Solo `app-server --stdio` exige stdout de protocolo JSON-RPC limpio hacia el
+scheduler. `login status` sigue leyendo el texto de autenticacion en stdout o
+stderr. `--version` usa la primera linea de stdout o stderr. `debug models` y
+`debug models --bundled` esperan el catalogo JSON del CLI. El `exec` y
+`exec resume` del implementer emiten JSONL de eventos. El `exec` y
+`exec resume` del reviewer emiten JSONL de eventos y el ultimo mensaje
+estructurado del schema de review.
+
+Si el handshake falla, el tick bloquea el run antes de despachar agentes. El
+resumen persistido nombra el rol afectado, `app-server --stdio` y un motivo
+seguro (`timeout`, `premature_eof`, `protocol_error`, `process_failure`,
+`cleanup_failure`, `output_limit` u otro valor tipado; `unknown` si falta).
+El recibo del tick usa la accion `blocked` y el detalle `failure_kind`
+(`preflight_validation_failed`); no repite ese resumen.
 
 ## `scheduler submit`
 
@@ -103,7 +151,12 @@ reanudan la sesión implementer exacta para correcciones. Una cuota detectada po
 evidencia estructurada/provider, o por un probe post-fallo `EXHAUSTED` con identidad
 autenticada y terminación resuelta,
 entra en `waiting_codex_capacity` y se reanuda automáticamente solo cuando el
-probe actual informa capacidad. Un contexto v1 histórico sigue ejecutándose si
+probe actual informa capacidad. Si el probe de espera queda `unavailable`, el
+recibo del tick conserva `codex_capacity_probe_unavailable` y añade un detalle
+acotado `role=<implementer|reviewer> reason=<motivo tipado>` (`unknown` si falta
+el motivo). `EXHAUSTED` permanece en `codex_capacity_exhausted`. Solo
+`AVAILABLE` reanuda la sesión, el turno y el presupuesto pendientes del mismo
+rol. Un wait histórico sin rol de continuación usa el reviewer. Un contexto v1 histórico sigue ejecutándose si
 su provider efectivo es Codex; una selección efectiva Cursor CLI se conserva
 para lectura, pero no puede start/retry/extend ni originar trabajo nuevo. Los
 timeouts Codex confirmados usan la política acotada compartida de tres reintentos
@@ -240,8 +293,9 @@ Cada fase crea identidades implementer/reviewer independientes. Una espera Codex
 inicial o de corrección conserva la hoja actual, ordinal, reserva, prompt y
 trabajo parcial; ni crea checkpoint ni materializa sucesor hasta el review
 aceptado. `AVAILABLE` desde el probe reanuda la misma sesión exacta, incluso tras
-reiniciar el servicio. `EXHAUSTED` o `UNAVAILABLE` conserva la espera. No existe
-`resume` manual de implementer Codex; el siguiente paso es `scheduler tick`.
+reiniciar el servicio. `EXHAUSTED` o `UNAVAILABLE` conserva la espera; un tick
+con probe `unavailable` informa `role=` y `reason=` en el detalle del recibo.
+No existe `resume` manual de implementer Codex; el siguiente paso es `scheduler tick`.
 Abort impide la siguiente fase y conserva trabajo/evidencia. Una terminación
 incierta mantiene la reserva hasta reconciliar el proceso exacto.
 

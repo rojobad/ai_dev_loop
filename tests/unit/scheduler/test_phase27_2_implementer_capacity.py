@@ -391,7 +391,7 @@ def test_post_failure_exhausted_probe_waits_and_resumes_exact_pending_turn(
     assert raw_outcome["wait_intent_sha256"] == sha256_file(
         run_root / raw_outcome["wait_intent_path"]
     )
-    assert probe_log.read_text(encoding="utf-8").splitlines() == ["probe"]
+    assert probe_log.read_text(encoding="utf-8").splitlines() == ["probe", "probe"]
     kinds = _effect_kinds(scheduler_paths, run_id)
     assert kinds.count(NORMALIZE_STAGING_EFFECT_KIND) == reviews_before_wait
     assert kinds.count(BOOTSTRAP_CODEX_REVIEW_EFFECT_KIND) == reviews_before_wait
@@ -442,7 +442,7 @@ def test_post_failure_probe_without_exhaustion_blocks_without_retry_authority(
     blocked = _run_to_blocked(_tick(git_repo, scheduler_paths), run_id)
 
     assert blocked.block_reason_kind == "codex_implementer_failure"
-    assert probe_log.read_text(encoding="utf-8").splitlines() == ["probe"]
+    assert probe_log.read_text(encoding="utf-8").splitlines() == ["probe", "probe"]
     kinds = _effect_kinds(scheduler_paths, run_id)
     assert kinds.count(RESUME_CODEX_IMPLEMENTER_EFFECT_KIND) == (0 if turn == "initial" else 1)
     assert kinds.count(NORMALIZE_STAGING_EFFECT_KIND) == (0 if turn == "initial" else 1)

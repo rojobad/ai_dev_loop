@@ -1307,6 +1307,8 @@ def create_fake_clis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[st
                             "result": limits_payload,
                         }}), flush=True)
                         sys.exit(0)
+                if methods == ["initialize", "initialized"]:
+                    sys.exit(0)
                 print("invalid probe handshake order: " + repr(methods), file=sys.stderr)
                 sys.exit(2)
 
@@ -1322,6 +1324,16 @@ def create_fake_clis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[st
                     sys.exit(2)
                 requests.append(payload)
             methods = [item.get("method") for item in requests if isinstance(item.get("method"), str)]
+            if methods == ["initialize", "initialized"]:
+                init_id = requests[0].get("id")
+                if init_id is None:
+                    print("missing probe request ids", file=sys.stderr)
+                    sys.exit(2)
+                print(json.dumps({{
+                    "id": init_id,
+                    "result": {{"capabilities": {{}}}},
+                }}), flush=True)
+                sys.exit(0)
             if methods != ["initialize", "initialized", "account/rateLimits/read"]:
                 print("invalid probe handshake order: " + repr(methods), file=sys.stderr)
                 sys.exit(2)
