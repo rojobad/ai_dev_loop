@@ -1,0 +1,87 @@
+schema_version: 4
+name: phase-31-token-accounting
+short_name: Contabilidad de tokens
+phases:
+- name: phase-31-1-codex-deltas
+  short_name: Codex por intento
+  plan_path: archive/implementation-history/plans/phase-31-1-codex-deltas.md
+  prompt_source_path: archive/implementation-history/plans/prompt_phase-31-1-codex-deltas.txt
+  implementer:
+    provider: cursor
+  cursor:
+    runtime: sdk-local
+    model: grok-4.7
+    parameters:
+      context: 256k
+      reasoning_effort: high
+      fast: false
+  codex:
+    review_model: gpt-6.3-astra
+    review_reasoning_effort: high
+  workflow:
+    max_review_iterations: 7
+    cursor_timeout_minutes: 90
+    codex_timeout_minutes: 90
+  commit_message: 'fix: count Codex token deltas once per inference attempt'
+- name: phase-31-2-failed-usage
+  short_name: Consumo de fallos
+  plan_path: archive/implementation-history/plans/phase-31-2-failed-usage.md
+  prompt_source_path: archive/implementation-history/plans/prompt_phase-31-2-failed-usage.txt
+  implementer:
+    provider: cursor
+  cursor:
+    runtime: sdk-local
+    model: grok-4.7
+    parameters:
+      context: 256k
+      reasoning_effort: high
+      fast: false
+  codex:
+    review_model: gpt-6.3-astra
+    review_reasoning_effort: high
+  workflow:
+    max_review_iterations: 7
+    cursor_timeout_minutes: 90
+    codex_timeout_minutes: 90
+  commit_message: 'feat: capture verified usage from failed and interrupted attempts'
+- name: phase-31-3-history-preview
+  short_name: Auditoría histórica
+  plan_path: archive/implementation-history/plans/phase-31-3-history-preview.md
+  prompt_source_path: archive/implementation-history/plans/prompt_phase-31-3-history-preview.txt
+  implementer:
+    provider: cursor
+  cursor:
+    runtime: sdk-local
+    model: grok-4.7
+    parameters:
+      context: 256k
+      reasoning_effort: high
+      fast: false
+  codex:
+    review_model: gpt-6.3-astra
+    review_reasoning_effort: high
+  workflow:
+    max_review_iterations: 7
+    cursor_timeout_minutes: 90
+    codex_timeout_minutes: 90
+  commit_message: 'feat: preview historical token accounting corrections'
+- name: phase-31-4-history-publication
+  short_name: Publicación y restauración
+  plan_path: archive/implementation-history/plans/phase-31-4-history-publication.md
+  prompt_source_path: archive/implementation-history/plans/prompt_phase-31-4-history-publication.txt
+  implementer:
+    provider: cursor
+  cursor:
+    runtime: sdk-local
+    model: grok-4.7
+    parameters:
+      context: 256k
+      reasoning_effort: high
+      fast: false
+  codex:
+    review_model: gpt-6.3-astra
+    review_reasoning_effort: high
+  workflow:
+    max_review_iterations: 7
+    cursor_timeout_minutes: 90
+    codex_timeout_minutes: 90
