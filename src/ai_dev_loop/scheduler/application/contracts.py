@@ -38,6 +38,13 @@ class SchedulerEngineError(AiDevLoopError):
             self.exit_code = ValidationError.exit_code
 
 
+def usage_statistics_corrupt() -> SchedulerEngineError:
+    return SchedulerEngineError(
+        SchedulerEngineErrorKind.CORRUPTION,
+        "usage statistics payload is invalid",
+    )
+
+
 class ReservationStatus(StrEnum):
     ACTIVE = "active"
     RELEASED = "released"

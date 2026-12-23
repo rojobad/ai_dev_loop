@@ -395,8 +395,8 @@ el contexto enviado; la salida indica el limite enviado solo cuando difiere.
 
 `scheduler usage` es una consulta de solo lectura. Separa el consumo directo del
 run y el total de su linaje de recuperación; `scheduler sequence usage` agrega una
-vez cada run adoptado por el linaje de fases. Ambos muestran el total conocido como
-cota inferior y cobertura `complete`, `partial`, `unknown` o `not_applicable`.
+vez cada run adoptado por el linaje de fases. Ambos muestran el total conocido y
+la cobertura `complete`, `partial`, `unknown` o `not_applicable`.
 Conservan categorías nativas y atribuyen Cursor/Codex por rol y etapa. No calculan
 costos, no ejecutan proveedores y no reescriben artefactos históricos. En un
 ledger schema 21 o posterior leen hechos SQLite ya importados. Si un intento
@@ -404,18 +404,57 @@ terminal todavía no tiene hecho, el total permanece desconocido y el diagnósti
 es `backfill_required`. Un ledger más antiguo sigue leyendo artefactos y no se
 migra al consultarlo.
 
+Desde el esquema 23, `codex_delta_v1` indica que los intentos nuevos de Codex
+aportan el incremento de su propia sesión y rol. Por ejemplo, tres cierres de
+100, 160 y 210 tokens aportan 100, 60 y 50. Si el último pertenece a un
+sucesor, su directo muestra 50 y el linaje 210. El filtro nunca cambia el
+límite de partida. Sin un límite anterior verificable, `codex_boundary_gap`
+deja ese tramo fuera del total. Un cero medido sí cuenta.
+
+Codex emite los contadores en `stdout`. Si solo se trunca `stderr`, el
+scheduler conserva los incrementos verificados aunque bloquee al implementador
+por salida incompleta. Si se trunca `stdout`, el prefijo medido puede aportar
+tokens, pero no sirve de base para calcular el incremento siguiente. En el
+ejemplo anterior, truncar `stdout` después de recibir 160 deja el tercer
+incremento sin determinar y el total conocido en 160.
+
+Si un límite anterior está dañado cuando llega el siguiente intento, la
+contabilidad de ese intento queda pendiente. Tras restaurar la evidencia,
+el scheduler puede conciliarla en un tick posterior sin repetir la inferencia.
+
+Si otro rol o run ya usó la sesión, un nuevo bootstrap acumulativo queda
+fuera de la suma con `codex_unverified_origin`. Esto incluye las identidades
+autenticadas conservadas al migrar y las que esperan publicación estadística.
+Cuando el scheduler permite
+reintentar el primer arranque del implementer por cuota y hay prueba de que
+no hubo sesión ni trabajo, el arranque autenticado siguiente puede partir de cero.
+
+Los informes con solo Codex anterior a la activación indican
+`codex_historical_v1`. Esos valores pueden contener acumulados solapados y
+no sirven como cota inferior. En un alcance con intentos Codex de ambas
+épocas, `codex_historical_excluded` señala que los anteriores quedan como
+desconocidos. El total parcial corregido sí es una cota inferior.
+Los diagnósticos se muestran en texto y en `diagnostics` del JSON.
+
 `scheduler usage-backfill` importa esos hechos históricos. Hace falta exactamente
 un alcance (`--all`, `--run-id` o `--project-name`) y exactamente un modo
 (`--check` o `--apply`). `--check` informa materialización y cobertura sin crear
 tablas, directorios ni progreso. También valida las observaciones
 comprometidas de cada hecho; si falta una fila exigida, no pertenece a ese
 hecho o su contador no coincide, el comando falla sin reparar ni leer
-artefactos. `--apply` migra el ledger existente e importa
+artefactos. Para Codex moderno comprueba también la revisión seleccionada,
+el límite y las huellas de origen con las mismas reglas que `scheduler usage`.
+Si hay observaciones sin selección, la preparación queda incompleta.
+`--apply` migra el ledger existente e importa
 como máximo `--max-attempts` intentos, en lotes de `--batch-size`. El recibo
 de texto, igual que el JSON, incluye `job_id` y `job_status`. `--resume`
-continúa ese identificador y rechaza un alcance o unos límites distintos. No
-borra artefactos, no lanza agentes y no convierte un cursor de trabajo completado
-en permiso para borrar fuentes. Un intento terminal todavía no importado entra
+continúa ese identificador y rechaza un alcance o unos límites distintos.
+Si `--apply` o `--resume` detectan una revisión, un límite de Codex,
+contadores o diagnósticos dañados al procesar un intento, el comando informa
+`usage statistics payload is invalid`. Ese intento queda pendiente y el
+trabajo conserva el progreso anterior. El backfill no borra artefactos,
+no lanza agentes y no convierte un cursor de trabajo completado en permiso
+para borrar fuentes. Un intento terminal todavía no importado entra
 en la cobertura del proveedor como `unknown` y queda contado aparte como deuda
 de materialización. Una deuda de asentamiento no es un desconocido ya asentado
 y deja `remaining` por encima de cero. Un desconocido asentado no bloquea la

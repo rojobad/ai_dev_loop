@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, cast
 
 from ai_dev_loop.integration_api.process_output_auth import (
+    AuthenticatedProcessAttempt,
     ProcessOutputIntegrityError,
     authenticate_process_attempt,
+)
+from ai_dev_loop.scheduler.application.codex_usage import authenticated_key, materialize
+from ai_dev_loop.scheduler.application.contracts import (
+    SchedulerEngineError,
+    SchedulerEngineErrorKind,
+    usage_statistics_corrupt,
 )
 from ai_dev_loop.scheduler.application.token_usage_query import (
     _INFERENCE_EFFECTS,
@@ -20,6 +27,7 @@ from ai_dev_loop.scheduler.application.token_usage_query import (
     _historical_codex_observations,
     _load_published_observations,
     _published_contribution_complete,
+    _validated_fact_payload,
 )
 from ai_dev_loop.scheduler.domain.common import encode_utc_instant
 from ai_dev_loop.scheduler.domain.cursor_contract import (
@@ -43,11 +51,15 @@ from ai_dev_loop.scheduler.domain.usage_facts import (
     require_sha256,
     safe_diagnostic_codes,
 )
+from ai_dev_loop.scheduler.infrastructure.codex_usage import remember_identity
 from ai_dev_loop.scheduler.infrastructure.protected_artifacts import ProtectedArtifactStore
 from ai_dev_loop.scheduler.infrastructure.readonly_protected_artifacts import (
     ReadOnlyProtectedArtifactStore,
 )
-from ai_dev_loop.scheduler.infrastructure.sqlite_store import SqliteSchedulerStore
+from ai_dev_loop.scheduler.infrastructure.sqlite_store import (
+    CODEX_USAGE_SCHEMA_VERSION,
+    SqliteSchedulerStore,
+)
 
 _RECONCILE_LIMIT = 32
 _TERMINAL_STATUSES = {"completed", "failed", "cancelled", "uncertain"}
@@ -119,14 +131,10 @@ def settle_ingested_attempt_usage(
         return
     wrote = False
     try:
-        conn.execute("SAVEPOINT usage_statistics")
         wrote = _settle_inside(store, artifacts, conn, attempt_id=attempt_id, now=now)
-        conn.execute("RELEASE SAVEPOINT usage_statistics")
     except UsageIngestionBarrier:
-        _rollback_savepoint(conn, "usage_statistics")
         raise
     except sqlite3.Error:
-        _rollback_savepoint(conn, "usage_statistics")
         with suppress(Exception):
             conn.execute("SAVEPOINT usage_statistics_obligation")
             wrote = _retain_statistics_write_obligation(
@@ -136,8 +144,13 @@ def settle_ingested_attempt_usage(
                 now=now,
             )
             conn.execute("RELEASE SAVEPOINT usage_statistics_obligation")
-    except Exception:
-        _rollback_savepoint(conn, "usage_statistics")
+    except Exception as exc:
+        # Damaged accounting evidence can be repaired independently of the
+        # provider. Keep first settlement retryable without reopening settled facts.
+        corrupt = (
+            isinstance(exc, SchedulerEngineError)
+            and exc.kind == SchedulerEngineErrorKind.CORRUPTION
+        )
         with suppress(Exception):
             conn.execute("SAVEPOINT usage_statistics_debt")
             logical_attempt_id = _logical_attempt_for_publisher(store, conn, attempt_id)
@@ -147,7 +160,9 @@ def settle_ingested_attempt_usage(
                 attempt_id=logical_attempt_id or attempt_id,
                 now=now,
                 settlement="pending",
-                diagnostic="attempt_usage_evidence_unavailable",
+                diagnostic=_WRITE_FAILED_DIAGNOSTIC
+                if corrupt
+                else "attempt_usage_evidence_unavailable",
                 publisher_attempt_id=attempt_id,
             )
             conn.execute("RELEASE SAVEPOINT usage_statistics_debt")
@@ -187,7 +202,6 @@ def reconcile_unacknowledged_usage(
             logical_attempt_id = str(row["logical_attempt_id"])
             publisher_attempt_id = str(row["publisher_attempt_id"])
             try:
-                conn.execute("SAVEPOINT usage_statistics_retry")
                 _settle_inside(
                     store,
                     artifacts,
@@ -196,9 +210,7 @@ def reconcile_unacknowledged_usage(
                     now=now,
                     logical_attempt_id=logical_attempt_id,
                 )
-                conn.execute("RELEASE SAVEPOINT usage_statistics_retry")
             except sqlite3.Error:
-                _rollback_savepoint(conn, "usage_statistics_retry")
                 with suppress(Exception):
                     _retain_statistics_write_obligation(
                         store,
@@ -208,7 +220,7 @@ def reconcile_unacknowledged_usage(
                     )
                 continue
             except Exception:
-                _rollback_savepoint(conn, "usage_statistics_retry")
+                pass
             refreshed = store.get_usage_attempt_fact(conn, logical_attempt_id)
             if refreshed is not None and str(refreshed["settlement_status"]) == "pending":
                 _mark_debt_if_terminal(
@@ -268,6 +280,17 @@ def merge_usage_snapshot(
     return "replayed"
 
 
+@contextmanager
+def _statistics_savepoint(conn: sqlite3.Connection) -> Iterator[None]:
+    conn.execute("SAVEPOINT usage_statistics")
+    try:
+        yield
+        conn.execute("RELEASE SAVEPOINT usage_statistics")
+    except Exception:
+        _rollback_savepoint(conn, "usage_statistics")
+        raise
+
+
 def _settle_inside(
     store: SqliteSchedulerStore,
     artifacts: ProtectedArtifactStore,
@@ -297,14 +320,60 @@ def _settle_inside(
         run_root = readonly.run_root(str(attempt["run_id"]))
         authenticated = authenticate_process_attempt(run_root, attempt, effect_kind=effect_kind)
     except (ProcessOutputIntegrityError, ValueError, OSError, TypeError, KeyError):
-        return _write_ledger_obligation(
-            store,
-            conn,
-            attempt_id=logical_attempt_id or attempt_id,
-            now=now,
-            settlement="pending",
-            diagnostic="attempt_usage_evidence_unavailable",
+        authenticated = None
+    if (
+        authenticated
+        and authenticated.outcome
+        and attempt["component"] in ("codex", "codex_implementer")
+        and attempt["completion_fence_id"]
+        and attempt["completion_envelope_sha256"]
+        and store._user_version(conn) >= CODEX_USAGE_SCHEMA_VERSION
+    ):
+        key = authenticated_key(
+            authenticated.invocation,
+            authenticated.outcome,
+            reviewer=attempt["component"] == "codex",
         )
+        if key:
+            # Retain negative evidence in the scheduler transaction even if the
+            # subsequent counter savepoint rolls back to a pending obligation.
+            with _statistics_savepoint(conn):
+                remember_identity(conn, attempt_id, key)
+    with _statistics_savepoint(conn):
+        if authenticated is None:
+            return _write_ledger_obligation(
+                store,
+                conn,
+                attempt_id=logical_attempt_id or attempt_id,
+                now=now,
+                settlement="pending",
+                diagnostic="attempt_usage_evidence_unavailable",
+            )
+        return _settle_authenticated(
+            store,
+            readonly,
+            conn,
+            attempt=attempt,
+            effect=effect,
+            authenticated=authenticated,
+            logical_attempt_id=logical_attempt_id,
+            now=now,
+        )
+
+
+def _settle_authenticated(
+    store: SqliteSchedulerStore,
+    readonly: ReadOnlyProtectedArtifactStore,
+    conn: sqlite3.Connection,
+    *,
+    attempt: sqlite3.Row,
+    effect: sqlite3.Row,
+    authenticated: AuthenticatedProcessAttempt,
+    logical_attempt_id: str | None,
+    now: datetime,
+) -> bool:
+    attempt_id = str(attempt["attempt_id"])
+    effect_kind = str(effect["effect_kind"])
     invocation = authenticated.invocation
     outcome = authenticated.outcome
     source_attempt_id = logical_attempt_id or _logical_attempt_id(
@@ -508,6 +577,14 @@ def _settle_inside(
         observations=tuple(writes),
         now=now,
     )
+    if projected.provider == "codex" and store._user_version(conn) >= CODEX_USAGE_SCHEMA_VERSION:
+        materialize(
+            conn,
+            attempt=logical,
+            invocation=invocation,
+            outcome=outcome or {},
+            observations=tuple(observations),
+        )
     return True
 
 
@@ -761,7 +838,20 @@ def _merge_observation(
     if existing is None:
         store.insert_usage_observation(conn, _observation_values(observation, now_text=now_text))
         return "inserted"
-    current = UsageObservationCountersV1.model_validate_json(_observation_semantic_json(existing))
+    if observation.provider == "codex" and (
+        existing["source_digest"] != observation.source_digest
+        or existing["source_dispatch_id"] != observation.source_dispatch_id
+        or existing["source_event_ordinal"] != observation.source_event_ordinal
+        or existing["completion_fence_id"] != observation.completion_fence_id
+        or existing["binding_sha256"] != observation.binding_sha256
+    ):
+        return "conflict"
+    try:
+        current = UsageObservationCountersV1.model_validate_json(
+            _observation_semantic_json(existing)
+        )
+    except (ValueError, TypeError) as exc:
+        raise usage_statistics_corrupt() from exc
     relation = observation_relation(current, observation.counters)
     if relation == "replayed":
         return "replayed"
@@ -831,14 +921,12 @@ def _merge_fact(
             },
         )
         return "inserted"
+    previous = _validated_fact_payload(existing)
     if str(existing["payload_sha256"]) == digest and str(existing["fact_payload"]) == text:
         return "replayed"
     if not _fact_enrichment_allowed(existing, payload):
-        codes = safe_diagnostic_codes(
-            json.loads(str(existing["diagnostic_codes"])) + ["usage_payload_conflict"]
-        )
-        conflict_payload = UsageFactPayloadV1.model_validate_json(str(existing["fact_payload"]))
-        conflict_payload = conflict_payload.model_copy(
+        codes = safe_diagnostic_codes([*previous.diagnostic_codes, "usage_payload_conflict"])
+        conflict_payload = previous.model_copy(
             update={"diagnostic_codes": codes, "settlement_status": "conflict"}
         )
         store.update_usage_attempt_fact(

@@ -453,6 +453,7 @@ def _run_codex_review(
     atomic_write_json(metadata_path, metadata, sensitive=True)
     events_sha256 = sha256_file(events_path) if events_path.is_file() else ""
     usage_capture = capture_codex_usage_safely(
+        session_id=bootstrap_session_id or resume_session_id,
         run_root=run_root,
         run_id=run_id,
         role="reviewer",
@@ -462,7 +463,8 @@ def _run_codex_review(
         source_dispatch_id=str(evidence["dispatch_id"]),
         source_artifact_path=events_rel,
         source_artifact_sha256=events_sha256,
-        capture_complete=not output_truncated,
+        # Only stdout carries the usage JSONL. Keep the combined operational flag.
+        capture_complete=not process.stdout_truncated,
     )
 
     outcome: dict[str, object] = {

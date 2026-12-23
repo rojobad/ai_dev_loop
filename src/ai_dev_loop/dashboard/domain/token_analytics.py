@@ -8,10 +8,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from ai_dev_loop.scheduler.domain.codex_usage import EffectiveUsage
 from ai_dev_loop.scheduler.domain.token_usage import (
     NormalizedUsage,
     UsageCoverage,
-    UsageObservationV1,
     UsageProvider,
     UsageRole,
     UsageStage,
@@ -65,7 +65,7 @@ NATIVE_CATEGORY_NAMES = {
 }
 AttemptEvidenceState = Literal["complete", "partial", "unknown"]
 PreparedObservations = tuple[
-    tuple[UsageObservationV1, tuple[tuple[TokenFlowName, int], ...]],
+    tuple[EffectiveUsage, tuple[tuple[TokenFlowName, int], ...]],
     ...,
 ]
 PreparedAttempt = tuple[AttemptEvidenceState, PreparedObservations]
@@ -82,7 +82,7 @@ class AttemptFact:
     role: UsageRole
     stage: UsageStage
     configured_model: str | None
-    observations: tuple[UsageObservationV1, ...]
+    observations: tuple[EffectiveUsage, ...]
     state: AttemptEvidenceState
 
 
@@ -255,7 +255,7 @@ def _prepared_attempt(
     attempt: AttemptFact,
     diagnostics: list[str],
 ) -> tuple[AttemptEvidenceState, PreparedObservations]:
-    kept: list[tuple[UsageObservationV1, tuple[tuple[TokenFlowName, int], ...]]] = []
+    kept: list[tuple[EffectiveUsage, tuple[tuple[TokenFlowName, int], ...]]] = []
     dropped = False
     for observation in attempt.observations:
         _require_safe(observation.normalized.total_tokens)

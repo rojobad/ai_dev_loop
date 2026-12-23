@@ -100,7 +100,7 @@ def test_a03_installed_base_wheel_reads_restored_statistics(
     assert origin.is_relative_to(venv.resolve())
     assert not origin.is_relative_to(_REPOSITORY / "src")
     assert payload["cursor_sdk"] == "absent"
-    assert payload["schema_version"] == 22
+    assert payload["schema_version"] == 23
     assert payload["database_sha256_before"] == payload["database_sha256_after"]
     assert payload["opener_calls"] == 0
     assert payload["known_total_tokens"] == _KNOWN_TOTAL

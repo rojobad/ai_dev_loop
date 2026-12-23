@@ -1358,6 +1358,7 @@ def test_f04_missing_published_codex_turn_is_recovered_across_public_reads(
     scheduler_paths: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
     monkeypatch.setenv(
         "FAKE_CODEX_IMPLEMENTER_USAGE_SEQUENCE_JSON",
         json.dumps(
@@ -1483,6 +1484,7 @@ def test_u02_both_codex_corrections_reviews_and_interrupted_attempt_are_attribut
     scheduler_paths: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
     monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_EDIT_PATH", "usage-corrections.txt")
     monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_SEQUENCE", "success,success,success")
     monkeypatch.setenv("FAKE_CODEX_REVIEW_SEQUENCE", "findings,findings,usage_limit")
@@ -1558,6 +1560,9 @@ def test_u02_codex_recovery_successor_includes_authenticated_ancestor_once(
     start_run(source_id, db_path=scheduler_paths["db_path"])
     _run_until(_tick(git_repo, scheduler_paths), source_id, "completed")
     subprocess.run(["git", "commit", "-qm", "accepted source"], cwd=git_repo, check=True)
+    # This fixture creates two independent bootstraps before linking the runs.
+    monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_SESSION_ID", "019def00-0000-0000-0000-0000000000cc")
+    monkeypatch.setenv("FAKE_CODEX_REVIEWER_SESSION_ID", "019def00-0000-0000-0000-0000000000dd")
     successor_id = _submit(
         git_repo,
         scheduler_paths,
@@ -1694,6 +1699,7 @@ def test_f06_adopted_sequence_replacement_and_shared_ancestry_count_once(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
     unrelated_repo = tmp_path / "unrelated-repo"
     shutil.copytree(git_repo, unrelated_repo)
     monkeypatch.setenv(

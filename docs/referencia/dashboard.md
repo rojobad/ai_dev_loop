@@ -202,8 +202,8 @@ Las lecturas públicas de `token-usage`, inspect y el Dashboard, en schema 21 o
 posterior, usan los hechos SQLite. No vuelven a abrir artefactos para validar
 números ni para atribuir el modelo ya importado. Quitar o modificar la fuente
 no cambia un total materializado; un import explícito posterior detecta un
-desacuerdo sin reemplazar el hecho conocido. La lectura suma solo las
-observaciones nombradas por el hecho. Si falta una de esas filas, o no
+desacuerdo sin reemplazar el hecho conocido. La lectura valida las
+observaciones nombradas por el hecho antes de seleccionar su contribución. Si falta una de esas filas, o no
 pertenece a ese intento, la consulta falla con integridad de datos y no usa
 una fila no referenciada ni vuelve a los archivos. Un intento terminal sin fila
 informa `backfill_required` y cobertura desconocida, sin caer a los archivos.
@@ -214,6 +214,22 @@ de fechas permanecen los de DUX-06/09. Una restauración de solo el archivo
 SQLite conserva esos alcances y estos números; no añade un control Apply ni
 reconstruye prompts. El procedimiento de operador está en
 [Respaldo de estadísticas SQLite](../operacion/respaldo-estadisticas-sqlite.md).
+
+En el esquema 23, los intentos nuevos de Codex usan una contribución por
+intento, calculada antes de aplicar filtros. La diferencia se calcula por
+campo entre límites de la misma sesión y rol, incluido el límite anterior
+al run seleccionado. El total es entrada más salida. Un subtipo sin ambos
+extremos sigue en `null`. La atribución `codex-delta-v1` conserva la
+normalización `provider-usage-v1` y el contrato API 1.13.
+
+`source.diagnostics` distingue `codex_delta_v1` de `codex_historical_v1`.
+La etiqueta **Historical v1** identifica los importes que incluyen recuentos
+antiguos de Codex que pueden solaparse. El diagnóstico de origen permanece
+disponible al filtrar. Una selección, fila o tooltip de Cursor conserva su
+propia cobertura y, si es parcial, su cota inferior.
+Cuando el alcance contiene también intentos corregidos de Codex,
+`codex_historical_excluded` deja los antiguos sin importe y mantiene sus
+intentos en la cobertura. Los filtros locales operan sobre esas mismas filas.
 
 `configuredModel` sale de la invocación autenticada de ese intento. Cursor usa
 el modelo del turno; el implementer Codex usa su modelo; el reviewer usa el
@@ -246,7 +262,7 @@ JavaScript fallan toda la consulta.
 
 Una cohorte vacía tiene cobertura `not_applicable` y total conocido `null`.
 Intentos elegibles sin evidencia tienen cobertura `unknown` y total `null`.
-Un total parcial es un límite inferior. La evidencia histórica ausente permanece
+Un total parcial corregido es un límite inferior. La evidencia histórica ausente permanece
 desconocida; no se inventan contadores, modelo ni rol. Creación de chat,
 preflight, reconciliación, sondas y efectos que no son inferencia no consumen
 tokens por sí mismos. Un reintento de inferencia real cuenta; repetir la
@@ -269,5 +285,5 @@ consulta. Un clic en una celda del mapa de categorías selecciona el modelo de
 la fila, no la columna solapada. El consumo del run usa solo sus hojas
 disjuntas y no hereda ese filtro. Los anchos positivos salen de hojas
 conocidas; un valor ausente no tiene ancho, un cero registrado sigue en cero y
-una cobertura parcial se muestra como límite inferior. La hora observada usa la
+solo la cobertura parcial corregida se muestra como límite inferior. La hora observada usa la
 zona IANA elegida. Los detalles numéricos y los IDs permanecen cerrados.

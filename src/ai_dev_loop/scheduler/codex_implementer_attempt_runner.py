@@ -291,6 +291,7 @@ def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[s
     }
     atomic_write_json(run_root / metadata_rel, metadata, sensitive=True)
     usage_capture = capture_codex_usage_safely(
+        session_id=captured_session,
         run_root=run_root,
         run_id=run_id,
         role="implementer",
@@ -300,7 +301,8 @@ def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[s
         source_dispatch_id=str(evidence["dispatch_id"]),
         source_artifact_path=events_rel,
         source_artifact_sha256=sha256_file(events_path),
-        capture_complete=not truncated,
+        # Only stdout carries the usage JSONL. Keep the combined operational flag.
+        capture_complete=not process.stdout_truncated,
     )
     # A nonzero result with a resolved process and authenticated identity may be
     # reclassified by the scheduler's bounded post-failure capacity probe. Keep
@@ -331,6 +333,8 @@ def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[s
         "failure_code": limit_classification.code.value,
         "limit_evidence_kind": limit_classification.evidence.value,
         "output_incomplete": truncated,
+        "stdout_truncated": process.stdout_truncated,
+        "stderr_truncated": process.stderr_truncated,
         "session_id": captured_session or "",
         "bootstrap_uncertainty_reason": uncertainty or "",
         "session_capture_path": session_rel or "",

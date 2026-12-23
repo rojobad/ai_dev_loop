@@ -296,7 +296,7 @@ def test_s02_codex_initial_and_review_persist_exact_counters_once(
         SqliteSchedulerStore.open_readonly(scheduler_paths["db_path"]),
         artifact_root=scheduler_paths["artifact_root"].parent / "missing-usage-artifacts",
     ).run_report(run_id)
-    assert missing.direct.known_total_tokens is None
+    assert missing.direct.known_total_tokens == 140
     assert len(_observations(store, run_id)) == 2
     _assert_no_raw_usage_text(store)
 

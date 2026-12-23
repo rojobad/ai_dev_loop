@@ -35,6 +35,7 @@ from ai_dev_loop.scheduler.application.fake_attempt_backend import (
 from ai_dev_loop.scheduler.application.review_retry import ReviewRetryService
 from ai_dev_loop.scheduler.application.safe_actions import safe_next_action_for_scheduler_state
 from ai_dev_loop.scheduler.application.start import start_run
+from ai_dev_loop.scheduler.application.token_usage_query import scheduler_usage
 from ai_dev_loop.scheduler.domain.codex_contract import (
     BOOTSTRAP_CODEX_IMPLEMENTER_EFFECT_KIND,
     BOOTSTRAP_CODEX_REVIEW_EFFECT_KIND,
@@ -454,12 +455,21 @@ def test_post_failure_probe_without_exhaustion_blocks_without_retry_authority(
         ).abort_run(run_id)
 
 
+@pytest.mark.parametrize("resume", [False, True])
 def test_proven_no_session_quota_gets_one_bootstrap_retry(
+    resume: bool,
     git_repo: Path,
     scheduler_paths: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_SEQUENCE", "usage_limit,success")
+    monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_SEQUENCE", "usage_limit,success,success")
+    a = dict(input_tokens=80, output_tokens=20)
+    b = dict(input_tokens=125, output_tokens=35)
+    monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_USAGE_SEQUENCE_JSON", json.dumps([None, a, b]))
+    monkeypatch.setenv("FAKE_CODEX_REVIEW_USAGE_SEQUENCE_JSON", json.dumps([b, b]))
+    monkeypatch.setenv(
+        "FAKE_CODEX_REVIEW_SEQUENCE", "findings,no_findings" if resume else "no_findings"
+    )
     monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_SESSION_ID", "")
     monkeypatch.setenv("FAKE_CODEX_CAPACITY", "exhausted")
     run_id = _submit(git_repo, scheduler_paths)
@@ -474,6 +484,13 @@ def test_proven_no_session_quota_gets_one_bootstrap_retry(
     monkeypatch.setenv("FAKE_CODEX_CAPACITY", "available")
     completed = _run_until(tick, run_id, "completed")
     assert completed.codex.implementer_no_session_bootstrap_retries == 1
+    report = scheduler_usage(run_id, **scheduler_paths).direct
+    assert report.known_total_tokens == (320 if resume else 260)
+    assert "codex_unverified_origin" not in report.diagnostics
+    if resume:
+        assert (
+            next(b for b in report.breakdowns if b.stage == "correction").known_total_tokens == 60
+        )
     assert (
         _effect_kinds(scheduler_paths, run_id).count(BOOTSTRAP_CODEX_IMPLEMENTER_EFFECT_KIND) == 2
     )

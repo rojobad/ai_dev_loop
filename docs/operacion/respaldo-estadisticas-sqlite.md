@@ -53,7 +53,7 @@ exactamente un modo (`--check` o `--apply`). `--check` no migra, no escribe y
 no abre artefactos para validar observaciones ya comprometidas; si falta una
 fila exigida, no pertenece al hecho o su contador no coincide, el comando falla
 sin reparar. `--apply` abre el store normal, migra si el ledger todavía no está
-en schema 22 e importa como máximo `--max-attempts` intentos. El recibo de
+en el esquema 23 e importa como máximo `--max-attempts` intentos. El recibo de
 texto y el JSON incluyen `job_id` y `job_status`. `--resume` implica apply y
 rechaza otro alcance u otros límites. Repite apply o resume hasta que el
 trabajo termine o se detenga de forma explícita. No lances agentes y no borres
@@ -78,6 +78,13 @@ configurados, rol, etapa y `statistically_ready`. Un intento terminal sin hecho
 sigue visible como `backfill_required` y deja la preparación incompleta. Un
 desconocido ya asentado no bloquea la preparación por sí solo. Una deuda de
 asentamiento o un conflicto sí dejan `remaining` por encima de cero.
+
+En el esquema 23, compara además los diagnósticos de atribución y los
+incrementos de Codex en directo y en linaje. La copia SQLite incluye los
+límites, las revisiones, la selección activa y las huellas opacas de sesión.
+La preparación del backfill comprueba la materialización de hechos y la
+integridad de las atribuciones seleccionadas. Un hecho materializado puede seguir
+sin incremento atribuible. Los totales históricos v1 pueden solaparse.
 
 ## 5. Respaldar solo SQLite y verificar la restauración
 

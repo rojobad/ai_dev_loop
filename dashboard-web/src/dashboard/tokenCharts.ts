@@ -181,7 +181,12 @@ export function heatmapColumnLabel(column: TokenHeatmapColumn): string {
   return labels[column];
 }
 
-export function coverageLabel(coverage: TokenCoverage): string {
+export function amountDiagnostics(diagnostics: string[], hasCodexAmount: boolean): string[] {
+  return hasCodexAmount ? diagnostics : diagnostics.filter((code) => code !== "codex_historical_v1");
+}
+
+export function coverageLabel(coverage: TokenCoverage, diagnostics: string[] = []): string {
+  if (diagnostics.includes("codex_historical_v1")) return `Historical v1 · ${coverage}`;
   if (coverage === "complete") return "Complete";
   if (coverage === "partial") return "Partial lower bound";
   if (coverage === "unknown") return "Unknown";
@@ -319,6 +324,10 @@ function sourceFlows(flows: TokenFlow[]): TokenFlowAmount[] {
 export function projectTokenUsage(data: TokenUsageData, facets: TokenFacets): TokenUsageView {
   const filteredRows = filterTokenRows(data.rows, facets);
   const filtered = facets.models.length > 0 || facets.role !== null;
+  const diagnostics = amountDiagnostics(
+    data.source.diagnostics,
+    filteredRows.some((row) => row.provider === "codex" && row.knownTotalTokens !== null),
+  );
   const buckets = bucketRows(filteredRows);
   const heatmap = heatmapRows(filteredRows);
   if (!filtered) {
@@ -333,7 +342,7 @@ export function projectTokenUsage(data: TokenUsageData, facets: TokenFacets): To
       flows: sourceFlows(data.source.flows),
       buckets,
       heatmap,
-      diagnostics: data.source.diagnostics,
+      diagnostics,
     };
   }
   const totals = sumNullable(
@@ -357,7 +366,7 @@ export function projectTokenUsage(data: TokenUsageData, facets: TokenFacets): To
     flows: TOKEN_FLOW_NAMES.map((name) => flowAmount(filteredRows, name)),
     buckets,
     heatmap,
-    diagnostics: data.source.diagnostics,
+    diagnostics,
   };
 }
 
@@ -383,8 +392,8 @@ function nodeId(prefix: string, parts: string[]): string {
   return [prefix, ...parts].join("\u001f");
 }
 
-function tooltipHtml(label: string, exact: number | null, coverage: TokenCoverage): string {
-  return `<strong>${escapeHtml(label)}</strong><br>${escapeHtml(formatTokenExact(exact))} · ${escapeHtml(coverageLabel(coverage))}`;
+function tooltipHtml(label: string, exact: number | null, coverage: TokenCoverage, diagnostics: string[]): string {
+  return `<strong>${escapeHtml(label)}</strong><br>${escapeHtml(formatTokenExact(exact))} · ${escapeHtml(coverageLabel(coverage, diagnostics))}`;
 }
 
 function bucketsByModel(buckets: TokenRoleBucket[]): Map<string, TokenRoleBucket[]> {
@@ -554,7 +563,7 @@ export function tokenSankeyOption(view: TokenUsageView): EChartsCoreOption {
     ],
     tooltip: {
       renderMode: "html",
-      formatter: (value: unknown) => chartTooltip(value),
+      formatter: (value: unknown) => chartTooltip(value, view.diagnostics),
     },
   };
 }
@@ -645,7 +654,7 @@ export function tokenSunburstOption(view: TokenUsageView): EChartsCoreOption {
     ],
     tooltip: {
       renderMode: "html",
-      formatter: (value: unknown) => chartTooltip(value),
+      formatter: (value: unknown) => chartTooltip(value, view.diagnostics),
     },
   };
 }
@@ -757,7 +766,7 @@ export function tokenHeatmapOption(view: TokenUsageView): EChartsCoreOption {
     ],
     tooltip: {
       renderMode: "html",
-      formatter: (value: unknown) => chartTooltip(value),
+      formatter: (value: unknown) => chartTooltip(value, view.diagnostics),
     },
   };
 }
@@ -808,7 +817,7 @@ export function runConsumptionOption(view: TokenUsageView): EChartsCoreOption {
     series,
     tooltip: {
       renderMode: "html",
-      formatter: (value: unknown) => chartTooltip(value),
+      formatter: (value: unknown) => chartTooltip(value, view.diagnostics),
     },
   };
 }
@@ -838,10 +847,11 @@ function chartLabel(value: unknown): string {
   return chartDatum(value)?.displayLabel ?? "";
 }
 
-function chartTooltip(value: unknown): string {
+function chartTooltip(value: unknown, diagnostics: string[]): string {
   const datum = chartDatum(value);
   if (!datum) return "";
-  return tooltipHtml(datum.displayLabel, datum.exact, datum.coverage);
+  const scoped = amountDiagnostics(diagnostics, datum.tokenSelection?.provider === "codex" && datum.exact !== null);
+  return tooltipHtml(datum.displayLabel, datum.exact, datum.coverage, scoped);
 }
 
 export function tokenSelectionFromChartEvent(value: unknown): TokenSelectionTarget | null {

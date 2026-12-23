@@ -12,16 +12,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
 
-from pydantic import ValidationError
-
 from ai_dev_loop.errors import ValidationError as AppValidationError
 from ai_dev_loop.integration_api.process_output_auth import (
     ProcessOutputIntegrityError,
     authenticate_process_attempt,
 )
+from ai_dev_loop.scheduler.application.codex_usage import materialize
 from ai_dev_loop.scheduler.application.contracts import (
     SchedulerEngineError,
     SchedulerEngineErrorKind,
+    usage_statistics_corrupt,
 )
 from ai_dev_loop.scheduler.application.token_usage_query import (
     _INFERENCE_EFFECTS,
@@ -30,6 +30,8 @@ from ai_dev_loop.scheduler.application.token_usage_query import (
     _historical_codex_observations,
     _load_published_observations,
     _published_contribution_complete,
+    _validated_codex_selection,
+    _validated_fact_payload,
     _validated_observations,
 )
 from ai_dev_loop.scheduler.application.token_usage_query import (
@@ -62,12 +64,16 @@ from ai_dev_loop.scheduler.domain.usage_facts import (
     canonical_sha256,
     safe_diagnostic_codes,
 )
+from ai_dev_loop.scheduler.infrastructure.codex_usage import historical, selected
 from ai_dev_loop.scheduler.infrastructure.paths import default_artifact_root, default_engine_db_path
 from ai_dev_loop.scheduler.infrastructure.protected_artifacts import ProtectedArtifactError
 from ai_dev_loop.scheduler.infrastructure.readonly_protected_artifacts import (
     ReadOnlyProtectedArtifactStore,
 )
-from ai_dev_loop.scheduler.infrastructure.sqlite_store import SqliteSchedulerStore
+from ai_dev_loop.scheduler.infrastructure.sqlite_store import (
+    CODEX_USAGE_SCHEMA_VERSION,
+    SqliteSchedulerStore,
+)
 
 _MAX_BOUND = 100_000
 _DEFAULT_BATCH_SIZE = 32
@@ -135,6 +141,9 @@ class UsageBackfillReport:
 class _ReadyImport:
     fact: _FactWrite
     observations: tuple[_ObservationWrite, ...]
+    invocation: dict[str, object]
+    outcome: dict[str, object]
+    evidence: tuple[UsageObservationV1, ...]
 
 
 @dataclass(frozen=True)
@@ -553,7 +562,14 @@ def _commit_candidate(
             and not isinstance(planned, _ReadyImport)
         ):
             return "skipped_unsettled"
+        modern_codex = (
+            attempt["component"] in ("codex", "codex_implementer")
+            and store._user_version(conn) >= CODEX_USAGE_SCHEMA_VERSION
+            and not historical(conn, attempt_id)
+        )
         if isinstance(planned, _ClassifiedImport):
+            if modern_codex:
+                selected(conn, attempt_id)
             if existing is not None and str(existing["settlement_status"]) in {
                 "settled",
                 "conflict",
@@ -581,6 +597,20 @@ def _commit_candidate(
                 observations=planned.observations,
                 now=now,
             )
+            # A backfill can win the race with ingestion reconciliation. Install
+            # the authenticated boundary before acknowledging the recovered fact.
+            if modern_codex and result != "conflict":
+                materialize(
+                    conn,
+                    attempt=attempt,
+                    invocation=planned.invocation,
+                    outcome=planned.outcome,
+                    observations=planned.evidence,
+                )
+            if modern_codex:
+                # A recovered pointer can reuse an existing immutable row.
+                # Validate it before committing or advancing this candidate.
+                selected(conn, attempt_id)
             store.acknowledge_classified_usage_facts(conn, now_text=encode_utc_instant(now))
             if result == "conflict":
                 return "conflict"
@@ -773,6 +803,9 @@ def _classify(
             import_origin=origin,
         ),
         observations=tuple(writes),
+        invocation=invocation,
+        outcome=outcome,
+        evidence=tuple(observations),
     )
 
 
@@ -1164,7 +1197,7 @@ def _readiness(
                         )
                         inspect_targets.append((dict(attempt), dict(effect), publishers))
                 continue
-            payload = _validated_fact(fact)
+            payload = _validated_fact_payload(fact)
             if payload.settlement_status == "pending":
                 pending_facts += 1
                 diagnostics.append("usage_statistics_pending")
@@ -1172,6 +1205,11 @@ def _readiness(
             if payload.coverage == "not_applicable":
                 materialized += 1
                 continue
+            modern_codex = (
+                payload.provider == "codex"
+                and store._user_version(conn) >= CODEX_USAGE_SCHEMA_VERSION
+                and not historical(conn, attempt_id)
+            )
             loaded = _validated_observations(
                 conn,
                 attempt_id,
@@ -1181,12 +1219,18 @@ def _readiness(
                 provider=payload.provider,
                 role=payload.role,
                 stage=payload.stage,
+                codex_fact=fact if modern_codex else None,
             )
+            if (
+                modern_codex
+                and _validated_codex_selection(conn, row, fact, payload, loaded) is None
+                and loaded
+            ):
+                unmaterialized += 1
+                diagnostics.append("codex_attribution_missing")
+                continue
             if payload.coverage == "complete" and not loaded:
-                raise SchedulerEngineError(
-                    SchedulerEngineErrorKind.CORRUPTION,
-                    "usage statistics payload is invalid",
-                )
+                raise usage_statistics_corrupt()
             materialized += 1
             codes = set(payload.diagnostic_codes)
             if payload.settlement_status == "debt":
@@ -1269,19 +1313,6 @@ def _readiness(
         remaining=remaining,
         diagnostics=tuple(sorted(set(safe_diagnostic_codes(diagnostics)))),
     )
-
-
-def _validated_fact(row: sqlite3.Row) -> UsageFactPayloadV1:
-    try:
-        payload = UsageFactPayloadV1.model_validate_json(str(row["fact_payload"]))
-        if canonical_sha256(payload.model_dump(mode="json")) != str(row["payload_sha256"]):
-            raise ValueError("usage fact digest mismatch")
-    except (ValidationError, ValueError, json.JSONDecodeError, TypeError) as exc:
-        raise SchedulerEngineError(
-            SchedulerEngineErrorKind.CORRUPTION,
-            "usage statistics payload is invalid",
-        ) from exc
-    return payload
 
 
 def _count_active(conn: sqlite3.Connection, request: UsageBackfillRequest) -> int:

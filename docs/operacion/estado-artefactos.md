@@ -74,6 +74,37 @@ $XDG_STATE_HOME/ai_dev_loop/
   preparación de `--check` usan solo los `observation_ids` del hecho y fallan
   si falta una fila exigida, no pertenece a ese hecho o su contador no
   coincide. Esa comprobación no repara filas ni abre artefactos.
+- El esquema 23 registra en `scheduler_codex_usage_legacy` los intentos de
+  Codex anteriores a la migración, sin modificar hechos ni observaciones v1.
+  La migración recoge las identidades completas disponibles en el estado
+  del scheduler y guarda sus huellas opacas en `scheduler_codex_usage_identities`.
+  En intentos nuevos la huella autenticada se guarda en la transacción del
+  scheduler antes de escribir los contadores. Si esa escritura queda pendiente,
+  la huella sigue impidiendo contar otra vez la sesión desde cero. Su único uso
+  es descartar orígenes nuevos. La autoridad para vincular y reanudar sesiones
+  permanece en el scheduler.
+  En la ingesta de los nuevos, `scheduler_codex_usage_boundaries` vincula el
+  límite nativo a la clave opaca de sesión, rol, intento, despacho, fence,
+  ordinal y huellas de la evidencia autenticada. La clave identifica la
+  sesión entre roles y runs. Cada lectura moderna comprueba el fence y el
+  vínculo de cada observación con el hecho y el límite seleccionados.
+  La cadena sigue el orden de lanzamiento del ledger por rol y los
+  sucesores de recuperación.
+  `scheduler_codex_usage_revisions` conserva las contribuciones inmutables de
+  `codex-delta-v1`. `scheduler_codex_usage_active` selecciona una por intento.
+  El cierre tardío y los cambios de selección dependientes se publican en la
+  misma transacción. La reconciliación de una escritura fallida solo repite
+  trabajo estadístico. Si el backfill recupera primero un hecho nuevo,
+  instala su límite y las contribuciones dependientes antes de confirmarlo.
+  Los intentos anteriores a la activación conservan la lectura histórica.
+- Solo un inicio nuevo autenticado permite partir de cero. Los eventos
+  `turn.completed` del formato actual de Codex contienen acumulados de sesión.
+  Se usa el último límite verificado, sin sumar sus instantáneas previas.
+  Un formato que declara explícitamente `usage_scope=turn` comunica importes
+  independientes. Un cambio de formato, sesión ajena o descenso incompatible
+  deja un diagnóstico. Si falta un cierre, el siguiente límite cierto permite
+  medir desde ahí sin cargar al nuevo intento el consumo del hueco.
+  Los contadores por turno de Cursor mantienen su tratamiento.
 - Desde schema 21, `scheduler usage`, `scheduler sequence usage`, `tokenUsage`
   y las consultas de tokens del Dashboard leen hechos SQLite. No reabren
   artefactos para validar números. Un intento terminal sin hecho informa

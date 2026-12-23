@@ -61,7 +61,7 @@ if TYPE_CHECKING:
         | AwaitingFinalizationSequenceState
     )
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 SEQUENCE_SCHEMA_VERSION = 5
 REVIEW_RETRY_SCHEMA_VERSION = 6
 SEQUENCE_RUN_LINEAGE_SCHEMA_VERSION = 9
@@ -88,6 +88,7 @@ MIGRATION_V19_NAME = "0019_cursor_sdk_retention"
 MIGRATION_V20_NAME = "0020_cursor_sdk_no_progress"
 MIGRATION_V21_NAME = "0021_usage_statistics"
 MIGRATION_V22_NAME = "0022_usage_backfill"
+MIGRATION_V23_NAME = "0023_codex_usage"
 SEQUENCE_REVIEW_RECOVERY_SCHEMA_VERSION = 11
 CURSOR_INITIAL_RECOVERY_SCHEMA_VERSION = 12
 CURSOR_SEQUENCE_REPLACEMENT_SCHEMA_VERSION = 13
@@ -98,6 +99,7 @@ CURSOR_SDK_RETENTION_SCHEMA_VERSION = 19
 CURSOR_SDK_NO_PROGRESS_SCHEMA_VERSION = 20
 USAGE_STATISTICS_SCHEMA_VERSION = 21
 USAGE_BACKFILL_SCHEMA_VERSION = 22
+CODEX_USAGE_SCHEMA_VERSION = 23
 REQUIRED_TABLES_V18 = frozenset(
     {
         "scheduler_schema_migrations",
@@ -141,9 +143,16 @@ REQUIRED_TABLES_V21 = REQUIRED_TABLES_V20 | {
     "scheduler_usage_attempt_facts",
     "scheduler_usage_observations",
 }
-REQUIRED_TABLES = REQUIRED_TABLES_V21 | {
+REQUIRED_TABLES_V22 = REQUIRED_TABLES_V21 | {
     "scheduler_usage_backfill_jobs",
     "scheduler_usage_backfill_items",
+}
+REQUIRED_TABLES = REQUIRED_TABLES_V22 | {
+    "scheduler_codex_usage_legacy",
+    "scheduler_codex_usage_identities",
+    "scheduler_codex_usage_boundaries",
+    "scheduler_codex_usage_revisions",
+    "scheduler_codex_usage_active",
 }
 REQUIRED_TABLES_V17 = REQUIRED_TABLES_V18 - {"scheduler_cursor_sdk_reconciliations"}
 REQUIRED_TABLES_V16 = REQUIRED_TABLES_V17 - {
@@ -208,8 +217,14 @@ REQUIRED_INDEXES_V21 = REQUIRED_INDEXES_V20 | {
     "idx_scheduler_usage_observations_attempt",
     "idx_scheduler_usage_observations_provider_role",
 }
-REQUIRED_INDEXES = REQUIRED_INDEXES_V21 | {
+REQUIRED_INDEXES_V22 = REQUIRED_INDEXES_V21 | {
     "idx_scheduler_usage_backfill_items_status",
+}
+REQUIRED_INDEXES = REQUIRED_INDEXES_V22 | {
+    "idx_codex_identity_session",
+    "idx_codex_boundary_session",
+    "idx_codex_boundary_previous",
+    "idx_codex_revision_boundary",
 }
 _USAGE_FACT_COLUMNS = (
     "logical_attempt_id",
@@ -481,6 +496,10 @@ def _migration_v22_sql() -> str:
     return _migration_sql("0022_usage_backfill.sql")
 
 
+def _migration_v23_sql() -> str:
+    return _migration_sql("0023_codex_usage.sql")
+
+
 def _split_sql_statements(sql: str) -> list[str]:
     statements: list[str] = []
     for chunk in sql.split(";"):
@@ -541,6 +560,8 @@ def migration_checksum(version: int) -> str:
         return hashlib.sha256(_migration_v21_sql().encode("utf-8")).hexdigest()
     if version == 22:
         return hashlib.sha256(_migration_v22_sql().encode("utf-8")).hexdigest()
+    if version == 23:
+        return hashlib.sha256(_migration_v23_sql().encode("utf-8")).hexdigest()
     raise ValueError(f"unsupported migration version {version}")
 
 
@@ -793,6 +814,8 @@ class SqliteSchedulerStore:
                 for migration_version in range(1, USAGE_BACKFILL_SCHEMA_VERSION):
                     self._verify_migration_checksum(conn, migration_version)
                 self._migrate_v21_to_v22(conn)
+            elif version == 22:
+                self._migrate_v22_to_v23(conn)
             else:
                 self._verify_current_schema(conn)
             self._apply_database_permissions(self.db_path)
@@ -1378,7 +1401,7 @@ class SqliteSchedulerStore:
 
     def _migrate_v21_to_v22(self, conn: sqlite3.Connection) -> None:
         if self._user_version(conn) >= USAGE_BACKFILL_SCHEMA_VERSION:
-            self._verify_current_schema(conn)
+            self._migrate_v22_to_v23(conn)
             return
         for migration_version in range(1, USAGE_BACKFILL_SCHEMA_VERSION):
             self._verify_migration_checksum(conn, migration_version)
@@ -1401,6 +1424,41 @@ class SqliteSchedulerStore:
                 ),
             )
             conn.execute("PRAGMA user_version = 22")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        self._apply_database_permissions(self.db_path)
+        self._migrate_v22_to_v23(conn)
+
+    def _migrate_v22_to_v23(self, conn: sqlite3.Connection) -> None:
+        if self._user_version(conn) >= CODEX_USAGE_SCHEMA_VERSION:
+            self._verify_current_schema(conn)
+            return
+        for migration_version in range(1, CODEX_USAGE_SCHEMA_VERSION):
+            self._verify_migration_checksum(conn, migration_version)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            from ai_dev_loop.scheduler.infrastructure.codex_usage import seed_historical_identities
+
+            for statement in _split_sql_statements(_migration_v23_sql()):
+                self._fault_maybe_raise_migration(statement)
+                conn.execute(statement)
+            seed_historical_identities(conn)
+            applied_at = encode_utc_instant(datetime.now(tz=UTC))
+            conn.execute(
+                """
+                INSERT INTO scheduler_schema_migrations(version, name, checksum, applied_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    CODEX_USAGE_SCHEMA_VERSION,
+                    MIGRATION_V23_NAME,
+                    migration_checksum(CODEX_USAGE_SCHEMA_VERSION),
+                    applied_at,
+                ),
+            )
+            conn.execute("PRAGMA user_version = 23")
             conn.commit()
         except Exception:
             conn.rollback()
@@ -1447,6 +1505,9 @@ class SqliteSchedulerStore:
         if target >= SCHEMA_VERSION:
             tables = REQUIRED_TABLES
             indexes = REQUIRED_INDEXES
+        elif target >= USAGE_BACKFILL_SCHEMA_VERSION:
+            tables = REQUIRED_TABLES_V22
+            indexes = REQUIRED_INDEXES_V22
         elif target >= USAGE_STATISTICS_SCHEMA_VERSION:
             tables = REQUIRED_TABLES_V21
             indexes = REQUIRED_INDEXES_V21
@@ -1543,9 +1604,7 @@ class SqliteSchedulerStore:
         )
 
     def schema_supports_usage_backfill(self, conn: sqlite3.Connection) -> bool:
-        return self._user_version(
-            conn
-        ) >= USAGE_BACKFILL_SCHEMA_VERSION and self.schema_has_table(
+        return self._user_version(conn) >= USAGE_BACKFILL_SCHEMA_VERSION and self.schema_has_table(
             conn, "scheduler_usage_backfill_jobs"
         )
 

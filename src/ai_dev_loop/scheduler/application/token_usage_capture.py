@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from ai_dev_loop.scheduler.domain.codex_usage import session_key
 from ai_dev_loop.scheduler.domain.token_usage import (
     NormalizedUsage,
     ProviderNativeUsage,
@@ -34,9 +35,16 @@ class UsageCaptureResult:
     completed_contributions: int = 0
     observed_contributions: int = 0
     contribution_complete: bool = False
+    codex_scope: str | None = None
+    session_key: str | None = None
 
     def outcome_fields(self) -> dict[str, object]:
         return {
+            **(
+                {"usage_counter_scope": self.codex_scope, "usage_session_key": self.session_key}
+                if self.codex_scope is not None
+                else {}
+            ),
             "usage_observations": list(self.bindings),
             "usage_diagnostics": list(self.diagnostics),
             "usage_capture": {
@@ -470,6 +478,7 @@ def capture_codex_usage_safely(
     source_artifact_path: str,
     source_artifact_sha256: str,
     capture_complete: bool,
+    session_id: str | None = None,
 ) -> UsageCaptureResult:
     bindings: list[dict[str, str]] = []
     diagnostics: list[str] = []
@@ -485,6 +494,8 @@ def capture_codex_usage_safely(
             code="codex_usage_source_unavailable",
         )
         return UsageCaptureResult(diagnostics=(code,), contribution_complete=False)
+    scopes: set[str] = set()
+    identity_ok = bool(session_id)
     completed_ordinal = 0
     valid: list[tuple[int, ProviderNativeUsage, NormalizedUsage]] = []
     for line in data.splitlines():
@@ -492,8 +503,16 @@ def capture_codex_usage_safely(
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(event, dict) or event.get("type") != "turn.completed":
+        if not isinstance(event, dict):
             continue
+        if event.get("type") == "thread.started" or "thread_id" in event:
+            identity_ok &= event.get("thread_id") == session_id
+        if event.get("type") != "turn.completed":
+            continue
+        # Current exec JSONL reports a session snapshot. Independent turn
+        # formats must identify themselves explicitly, never by magnitude.
+        scope = event.get("usage_scope", "session")
+        scopes.add(scope if scope in ("session", "turn") else "unverified")
         completed_ordinal += 1
         usage = event.get("usage")
         if usage is None:
@@ -569,6 +588,8 @@ def capture_codex_usage_safely(
     return UsageCaptureResult(
         bindings=tuple(bindings),
         diagnostics=tuple(diagnostics),
+        codex_scope=next(iter(scopes)) if len(scopes) == 1 else "unverified",
+        session_key=session_key(session_id) if identity_ok and session_id else None,
         completed_contributions=completed_ordinal,
         observed_contributions=len(bindings),
         contribution_complete=contribution_complete and len(bindings) == len(valid),

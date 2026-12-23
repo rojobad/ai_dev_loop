@@ -19,6 +19,7 @@ from ai_dev_loop.integration_api.process_output_auth import (
 from ai_dev_loop.scheduler.application.contracts import (
     SchedulerEngineError,
     SchedulerEngineErrorKind,
+    usage_statistics_corrupt,
 )
 from ai_dev_loop.scheduler.application.token_usage_capture import MAX_USAGE_OBSERVATION_BYTES
 from ai_dev_loop.scheduler.domain.codex_contract import (
@@ -26,6 +27,7 @@ from ai_dev_loop.scheduler.domain.codex_contract import (
     IMPLEMENTER_ATTEMPT_EFFECT_KINDS,
     MAX_CODEX_EVENTS_ARTIFACT_BYTES,
 )
+from ai_dev_loop.scheduler.domain.codex_usage import CodexBoundary, CodexRevision, EffectiveUsage
 from ai_dev_loop.scheduler.domain.cursor_contract import (
     MAX_CURSOR_EVENTS_ARTIFACT_BYTES,
     RECONCILE_CURSOR_SDK_RUN_EFFECT_KIND,
@@ -49,6 +51,7 @@ from ai_dev_loop.scheduler.domain.usage_facts import (
     UsageObservationCountersV1,
     canonical_sha256,
 )
+from ai_dev_loop.scheduler.infrastructure.codex_usage import evidence_digests, historical, selected
 from ai_dev_loop.scheduler.infrastructure.paths import (
     default_artifact_root,
     default_engine_db_path,
@@ -56,7 +59,10 @@ from ai_dev_loop.scheduler.infrastructure.paths import (
 from ai_dev_loop.scheduler.infrastructure.readonly_protected_artifacts import (
     ReadOnlyProtectedArtifactStore,
 )
-from ai_dev_loop.scheduler.infrastructure.sqlite_store import SqliteSchedulerStore
+from ai_dev_loop.scheduler.infrastructure.sqlite_store import (
+    CODEX_USAGE_SCHEMA_VERSION,
+    SqliteSchedulerStore,
+)
 
 _INFERENCE_EFFECTS = frozenset(
     {RUN_CURSOR_TURN_EFFECT_KIND} | CODEX_ATTEMPT_EFFECT_KINDS | IMPLEMENTER_ATTEMPT_EFFECT_KINDS
@@ -77,7 +83,7 @@ class DirectUsageAttempt:
     role: Literal["implementer", "reviewer"]
     stage: Literal["initial", "correction", "review"]
     configured_model: str | None
-    observations: tuple[UsageObservationV1, ...]
+    observations: tuple[EffectiveUsage, ...]
     state: Literal["complete", "partial", "unknown"]
 
 
@@ -339,11 +345,14 @@ def _historical_codex_observations(
         return [], False
     parsed: list[tuple[int, ProviderNativeUsage, NormalizedUsage]] = []
     ordinal = 0
-    stream_complete = not bool(
-        outcome.get("stdout_truncated")
-        or outcome.get("review_output_truncated")
-        or outcome.get("output_incomplete")
-    )
+    # Older captures may only have a combined truncation flag.
+    stdout_truncated = outcome.get("stdout_truncated")
+    if "stdout_truncated" in outcome:
+        stream_complete = stdout_truncated is False
+    else:
+        stream_complete = not (
+            outcome.get("review_output_truncated") or outcome.get("output_incomplete")
+        )
     for line in text.splitlines():
         try:
             event = json.loads(line)
@@ -458,7 +467,7 @@ def _aggregate_scope(
     scope: Literal["direct", "recovery_lineage", "sequence"],
     run_ids: tuple[str, ...],
     attempts: dict[str, _Attempt],
-    observations: dict[str, list[UsageObservationV1]],
+    observations: dict[str, list[EffectiveUsage]],
     diagnostics: list[str],
     attempt_completeness: dict[str, bool] | None = None,
     unattributed_attempts: int = 0,
@@ -472,7 +481,7 @@ def _aggregate_scope(
         complete_count = 0
         partial_count = 0
         unknown_count = 0
-        all_observations: list[UsageObservationV1] = []
+        all_observations: list[EffectiveUsage] = []
         for attempt in grouped:
             items = observations.get(attempt.attempt_id, [])
             all_observations.extend(items)
@@ -564,20 +573,15 @@ def _aggregate_scope(
     )
 
 
-def _usage_statistics_corrupt() -> SchedulerEngineError:
-    return SchedulerEngineError(
-        SchedulerEngineErrorKind.CORRUPTION,
-        "usage statistics payload is invalid",
-    )
-
-
 def _validated_fact_payload(row: sqlite3.Row) -> UsageFactPayloadV1:
     try:
         payload = UsageFactPayloadV1.model_validate_json(str(row["fact_payload"]))
         if canonical_sha256(payload.model_dump(mode="json")) != str(row["payload_sha256"]):
             raise ValueError("usage fact digest mismatch")
+        if json.loads(str(row["diagnostic_codes"])) != list(payload.diagnostic_codes):
+            raise ValueError("usage fact diagnostics mismatch")
     except (ValidationError, ValueError, json.JSONDecodeError, TypeError) as exc:
-        raise _usage_statistics_corrupt() from exc
+        raise usage_statistics_corrupt() from exc
     return payload
 
 
@@ -622,6 +626,7 @@ def _validated_observations(
     provider: str,
     role: str,
     stage: str,
+    codex_fact: sqlite3.Row | None = None,
 ) -> tuple[UsageObservationV1, ...]:
     """Load only the fact's committed observation ids, in that order."""
 
@@ -635,13 +640,20 @@ def _validated_observations(
             (observation_id,),
         ).fetchone()
         if row is None:
-            raise _usage_statistics_corrupt()
+            raise usage_statistics_corrupt()
+        if codex_fact is not None and (
+            row["completion_fence_id"] != codex_fact["completion_fence_id"]
+            or row["binding_sha256"] != codex_fact["binding_sha256"]
+            or row["binding_kind"] != "completion_envelope"
+            or codex_fact["binding_kind"] != "completion_envelope"
+        ):
+            raise usage_statistics_corrupt()
         if str(row["publisher_attempt_id"]) not in _observation_publishers(
             conn,
             attempt_id=attempt_id,
             fact_publisher_id=publisher_attempt_id,
         ):
-            raise _usage_statistics_corrupt()
+            raise usage_statistics_corrupt()
         if (
             str(row["logical_attempt_id"]) != attempt_id
             or str(row["run_id"]) != run_id
@@ -649,7 +661,7 @@ def _validated_observations(
             or str(row["role"]) != role
             or str(row["stage"]) != stage
         ):
-            raise _usage_statistics_corrupt()
+            raise usage_statistics_corrupt()
         try:
             native = ProviderNativeUsage.model_validate_json(str(row["native_payload"]))
             normalized = NormalizedUsage.model_validate_json(str(row["normalized_payload"]))
@@ -701,9 +713,52 @@ def _validated_observations(
             if observation.scheduler_attempt_id != attempt_id:
                 raise ValueError("usage observation attempt mismatch")
         except (ValidationError, ValueError, json.JSONDecodeError, TypeError) as exc:
-            raise _usage_statistics_corrupt() from exc
+            raise usage_statistics_corrupt() from exc
         loaded.append(observation)
     return tuple(loaded)
+
+
+def _validated_codex_selection(
+    conn: sqlite3.Connection,
+    attempt: sqlite3.Row,
+    fact: sqlite3.Row,
+    payload: UsageFactPayloadV1,
+    loaded: tuple[UsageObservationV1, ...],
+) -> tuple[CodexBoundary, CodexRevision] | None:
+    """Validate the same SQLite evidence for public reads and backfill readiness."""
+    selection = selected(conn, attempt["attempt_id"])
+    if selection is None or not loaded:
+        return selection
+    bound, revision = selection
+    # A rejected incoming publication can have a different envelope. The
+    # committed observations must still agree with the original fact and boundary.
+    if (
+        bound.attempt_id != payload.logical_attempt_id
+        or bound.run_id != attempt["run_id"]
+        or bound.run_id != payload.run_id
+        or bound.dispatch_id != attempt["dispatch_id"]
+        or bound.fence != attempt["completion_fence_id"]
+        or bound.fence != fact["completion_fence_id"]
+        or bound.envelope != fact["binding_sha256"]
+        or (
+            payload.settlement_status != "conflict"
+            and bound.envelope != attempt["completion_envelope_sha256"]
+        )
+        or (payload.settlement_status == "settled" and bound.fact_digest != fact["payload_sha256"])
+        or bound.role != payload.role
+        or bound.stage != payload.stage
+        or not set(evidence_digests(loaded)) <= set(bound.evidence_digests)
+    ):
+        raise usage_statistics_corrupt()
+    # A v1 debt may retain a verified subset of independent turns only.
+    if bound.observations != payload.observation_ids and not (
+        payload.settlement_status == "debt"
+        and bound.scope == "turn"
+        and revision.contribution
+        and set(payload.observation_ids) < set(bound.observations)
+    ):
+        raise usage_statistics_corrupt()
+    return selection
 
 
 def _ledger_attempt(row: sqlite3.Row) -> _Attempt | None:
@@ -824,7 +879,7 @@ class TokenUsageReadService:
         checkpoint: Callable[[], None] | None = None,
     ) -> tuple[
         dict[str, _Attempt],
-        dict[str, list[UsageObservationV1]],
+        dict[str, list[EffectiveUsage]],
         dict[str, bool],
         int,
         list[str],
@@ -841,7 +896,7 @@ class TokenUsageReadService:
         checkpoint: Callable[[], None] | None = None,
     ) -> tuple[
         dict[str, _Attempt],
-        dict[str, list[UsageObservationV1]],
+        dict[str, list[EffectiveUsage]],
         dict[str, bool],
         int,
         list[str],
@@ -849,15 +904,19 @@ class TokenUsageReadService:
         """Project imported facts. This path does not open source artifacts."""
 
         attempts: dict[str, _Attempt] = {}
-        observations: dict[str, list[UsageObservationV1]] = {}
+        observations: dict[str, list[EffectiveUsage]] = {}
         completeness: dict[str, bool] = {}
         diagnostics: list[str] = []
         unattributed = 0
+        modern = self.store._user_version(conn) >= CODEX_USAGE_SCHEMA_VERSION
+        legacy_ids: set[str] = set()
+        corrected = False
         for run_id in run_ids:
             _checkpoint(checkpoint)
             rows = conn.execute(
                 """
                 SELECT attempt.attempt_id, attempt.run_id, attempt.dispatch_id, attempt.status,
+                       attempt.completion_fence_id, attempt.completion_envelope_sha256,
                        effect.effect_kind, effect.effect_payload
                 FROM scheduler_attempts AS attempt
                 JOIN scheduler_effects AS effect
@@ -873,6 +932,11 @@ class TokenUsageReadService:
                     continue
                 _checkpoint(checkpoint)
                 attempt_id = str(row["attempt_id"])
+                if effect_kind != RUN_CURSOR_TURN_EFFECT_KIND:
+                    if not modern or historical(conn, attempt_id):
+                        legacy_ids.add(attempt_id)
+                    else:
+                        corrected = True
                 fact = self.store.get_usage_attempt_fact(conn, attempt_id)
                 if fact is None:
                     if str(row["status"]) not in {
@@ -899,7 +963,7 @@ class TokenUsageReadService:
                     continue
                 payload = _validated_fact_payload(fact)
                 if payload.logical_attempt_id != attempt_id or payload.run_id != run_id:
-                    raise _usage_statistics_corrupt()
+                    raise usage_statistics_corrupt()
                 if payload.coverage == "not_applicable":
                     continue
                 loaded = (
@@ -914,10 +978,13 @@ class TokenUsageReadService:
                         provider=payload.provider,
                         role=payload.role,
                         stage=payload.stage,
+                        codex_fact=fact
+                        if payload.provider == "codex" and attempt_id not in legacy_ids
+                        else None,
                     )
                 )
                 if payload.coverage == "complete" and not loaded:
-                    raise _usage_statistics_corrupt()
+                    raise usage_statistics_corrupt()
                 attempts[attempt_id] = _Attempt(
                     run_id=run_id,
                     attempt_id=attempt_id,
@@ -928,9 +995,35 @@ class TokenUsageReadService:
                     configured_model=payload.configured_model,
                     outcome=None,
                 )
+                diagnostics.extend(payload.diagnostic_codes)
+                if (
+                    payload.provider == "codex"
+                    and attempt_id not in legacy_ids
+                    and payload.settlement_status != "pending"
+                ):
+                    selection = _validated_codex_selection(conn, row, fact, payload, loaded)
+                    if selection is None:
+                        diagnostics.append("codex_attribution_missing")
+                        completeness[attempt_id] = False
+                        continue
+                    bound, revision = selection
+                    if not loaded:
+                        diagnostics.append(revision.diagnostic or "codex_missing_boundary")
+                        completeness[attempt_id] = False
+                        continue
+                    if bound.observations != payload.observation_ids:
+                        # Only the verified independent-turn subset can reach here.
+                        observations[attempt_id] = list(loaded)
+                        completeness[attempt_id] = False
+                        continue
+                    if revision.diagnostic:
+                        diagnostics.append(revision.diagnostic)
+                    if revision.contribution is not None:
+                        observations[attempt_id] = [revision.contribution]
+                    completeness[attempt_id] = revision.coverage == "complete"
+                    continue
                 if loaded:
                     observations[attempt_id] = list(loaded)
-                diagnostics.extend(payload.diagnostic_codes)
                 if payload.settlement_status == "pending":
                     diagnostics.append("usage_statistics_pending")
                     completeness[attempt_id] = False
@@ -941,6 +1034,16 @@ class TokenUsageReadService:
                     completeness[attempt_id] = all(item.availability == "known" for item in loaded)
                 else:
                     completeness[attempt_id] = False
+        if corrected:
+            diagnostics.append("codex_delta_v1")
+        if legacy_ids:
+            if corrected:
+                diagnostics.append("codex_historical_excluded")
+                for legacy_id in legacy_ids:
+                    observations.pop(legacy_id, None)
+                    completeness[legacy_id] = False
+            else:
+                diagnostics.append("codex_historical_v1")
         return attempts, observations, completeness, unattributed, diagnostics
 
     def _collect_from_artifacts(
@@ -951,7 +1054,7 @@ class TokenUsageReadService:
         checkpoint: Callable[[], None] | None = None,
     ) -> tuple[
         dict[str, _Attempt],
-        dict[str, list[UsageObservationV1]],
+        dict[str, list[EffectiveUsage]],
         dict[str, bool],
         int,
         list[str],
@@ -1016,7 +1119,7 @@ class TokenUsageReadService:
                     diagnostics.append("attempt_usage_evidence_invalid")
                     if effect in _INFERENCE_EFFECTS:
                         unattributed_attempts += 1
-        observations: dict[str, list[UsageObservationV1]] = {}
+        observations: dict[str, list[EffectiveUsage]] = {}
         seen: set[str] = set()
         publication_incomplete: set[str] = set()
         for row, invocation, outcome in authenticated_rows:
@@ -1047,6 +1150,7 @@ class TokenUsageReadService:
         for attempt in attempts.values():
             if attempt.provider != "codex":
                 continue
+            diagnostics.append("codex_historical_v1")
             historical, complete = _historical_codex_observations(
                 artifacts=self.artifacts,
                 attempt=attempt,
@@ -1232,6 +1336,8 @@ def render_usage_report(report: RunUsageReport | SequenceUsageReport, *, output:
             f"{scope.scope}: known_total_tokens={total}; coverage={scope.coverage}; "
             f"attempts={scope.inference_attempts}"
         )
+        if scope.diagnostics:
+            lines.append("  diagnostics=" + ", ".join(scope.diagnostics))
         for item in scope.breakdowns:
             item_total = (
                 "unknown" if item.known_total_tokens is None else str(item.known_total_tokens)

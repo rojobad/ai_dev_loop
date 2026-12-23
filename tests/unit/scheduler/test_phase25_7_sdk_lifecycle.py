@@ -785,6 +785,11 @@ def test_cli_inspection_does_not_create_or_migrate_a_ledger(isolated_xdg: Path) 
             "scheduler_cursor_sdk_disposals",
         ):
             conn.execute(f"DROP TABLE {table}")
+        conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_active")
+        conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_revisions")
+        conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_boundaries")
+        conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_identities")
+        conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_legacy")
         conn.execute("DROP TABLE IF EXISTS scheduler_usage_backfill_items")
         conn.execute("DROP TABLE IF EXISTS scheduler_usage_backfill_jobs")
         conn.execute("DROP TABLE IF EXISTS scheduler_usage_observations")
