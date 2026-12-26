@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ai_dev_loop.fresh_codex_reviewer import classify_bootstrap_session_id_from_text
@@ -197,6 +198,7 @@ def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[s
 
     before_text = _status_text(repo_root)
     atomic_write_text(run_root / before_rel, before_text, sensitive=True)
+    usage_start = datetime.now(UTC)
     process = run_process_streaming(
         args,
         cwd=repo_root,
@@ -210,6 +212,7 @@ def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[s
         max_stderr_bytes=MAX_CODEX_CAPTURE_STDERR_BYTES,
         drain_after_limit=True,
     )
+    usage_stop = datetime.now(UTC)
     after_text = _status_text(repo_root)
     atomic_write_text(run_root / after_rel, after_text, sensitive=True)
     partial_work_sha256 = worktree_content_fingerprint(repo_root, status_text=after_text)
@@ -291,6 +294,9 @@ def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[s
     }
     atomic_write_json(run_root / metadata_rel, metadata, sensitive=True)
     usage_capture = capture_codex_usage_safely(
+        invocation=evidence,
+        start=usage_start,
+        stop=usage_stop,
         session_id=captured_session,
         run_root=run_root,
         run_id=run_id,

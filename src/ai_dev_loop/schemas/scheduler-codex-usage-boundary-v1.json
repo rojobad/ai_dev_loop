@@ -124,6 +124,153 @@
       },
       "title": "ProviderNativeUsage",
       "type": "object"
+    },
+    "RolloutClosure": {
+      "additionalProperties": false,
+      "description": "Explicitly identified task closed without a local counter.",
+      "properties": {
+        "turn_key": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Turn Key",
+          "type": "string"
+        },
+        "prior": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RolloutPrefix"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prefix": {
+          "$ref": "#/$defs/RolloutPrefix"
+        }
+      },
+      "required": [
+        "turn_key",
+        "prior",
+        "prefix"
+      ],
+      "title": "RolloutClosure",
+      "type": "object"
+    },
+    "RolloutInterval": {
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "session_key": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Session Key",
+          "type": "string"
+        },
+        "turn_key": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Turn Key",
+          "type": "string"
+        },
+        "prefix": {
+          "$ref": "#/$defs/RolloutPrefix"
+        },
+        "prior": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RolloutPrefix"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "start": {
+          "title": "Start",
+          "type": "string"
+        },
+        "stop": {
+          "title": "Stop",
+          "type": "string"
+        },
+        "count": {
+          "exclusiveMinimum": 0,
+          "title": "Count",
+          "type": "integer"
+        },
+        "first_local": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderNativeUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "base": {
+          "$ref": "#/$defs/ProviderNativeUsage"
+        },
+        "end": {
+          "$ref": "#/$defs/ProviderNativeUsage"
+        },
+        "complete": {
+          "title": "Complete",
+          "type": "boolean"
+        },
+        "closed_after_gap": {
+          "anyOf": [
+            {
+              "const": true,
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Closed After Gap"
+        }
+      },
+      "required": [
+        "session_key",
+        "turn_key",
+        "prefix",
+        "prior",
+        "start",
+        "stop",
+        "count",
+        "base",
+        "end",
+        "complete"
+      ],
+      "title": "RolloutInterval",
+      "type": "object"
+    },
+    "RolloutPrefix": {
+      "additionalProperties": false,
+      "properties": {
+        "size": {
+          "exclusiveMinimum": 0,
+          "title": "Size",
+          "type": "integer"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "size",
+        "sha256"
+      ],
+      "title": "RolloutPrefix",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -259,6 +406,52 @@
       ],
       "title": "Scope",
       "type": "string"
+    },
+    "rollout": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RolloutInterval"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "launch_digest": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Launch Digest"
+    },
+    "fallback_task": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RolloutClosure"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "fallback_base": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProviderNativeUsage"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "value": {
       "anyOf": [

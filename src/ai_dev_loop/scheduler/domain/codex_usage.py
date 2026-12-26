@@ -45,6 +45,90 @@ class CodexContribution(_Payload):
         return self
 
 
+class RolloutPrefix(_Payload):
+    size: int = Field(gt=0)
+    sha256: Digest
+
+
+class RolloutClosure(_Payload):
+    """Explicitly identified task closed without a local counter."""
+
+    turn_key: Digest
+    prior: RolloutPrefix | None
+    prefix: RolloutPrefix
+
+    @model_validator(mode="after")
+    def check(self) -> RolloutClosure:
+        if self.prior and self.prior.size >= self.prefix.size:
+            raise ValueError("missing task extension")
+        return self
+
+
+class RolloutInterval(_Payload):
+    schema_version: Literal[1] = 1
+    session_key: Digest
+    turn_key: Digest
+    prefix: RolloutPrefix
+    prior: RolloutPrefix | None
+    start: str
+    stop: str
+    count: int = Field(gt=0)
+    first_local: ProviderNativeUsage | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    base: ProviderNativeUsage
+    end: ProviderNativeUsage
+    complete: bool
+    # Older partial intervals do not establish a reusable endpoint.
+    closed_after_gap: Literal[True] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @property
+    def endpoint_closed(self) -> bool:
+        return self.complete or self.closed_after_gap is True
+
+    @model_validator(mode="after")
+    def check(self) -> RolloutInterval:
+        difference(self.end, self.base)
+        if self.closed_after_gap and self.complete:
+            raise ValueError("inconsistent interval coverage")
+        if self.first_local is not None:
+            if self.count < 2:
+                raise ValueError("missing in-task extension")
+            difference(self.first_local, self.base)
+            difference(self.end, self.first_local)
+        if self.prior and self.prior.size >= self.prefix.size:
+            raise ValueError("missing rollout extension")
+        return self
+
+
+class StoppedRolloutV1(_Payload):
+    """Protected cutoff, including a negative observation, for a stopped worker."""
+
+    schema_version: Literal[1] = 1
+    launch_digest: Digest
+    stop: str
+    usage_rollout: RolloutInterval | None = None
+    usage_rollout_error: (
+        Literal[
+            "codex_rollout_budget",
+            "codex_rollout_unverified",
+            "codex_rollout_global_gap",
+            "codex_rollout_attribution_gap",
+        ]
+        | None
+    ) = None
+
+    @model_validator(mode="after")
+    def check(self) -> StoppedRolloutV1:
+        if self.usage_rollout and (
+            self.usage_rollout.stop != self.stop or self.usage_rollout_error
+        ):
+            raise ValueError("inconsistent stopped rollout")
+        return self
+
+
 class CodexBoundary(_Payload):
     schema_version: Literal[1] = 1
     attempt_id: str
@@ -63,6 +147,14 @@ class CodexBoundary(_Payload):
     evidence_digests: tuple[Digest, ...]
     ordinal: int = Field(ge=0)
     scope: Scope
+    rollout: RolloutInterval | None = Field(default=None, exclude_if=lambda value: value is None)
+    launch_digest: Digest | None = Field(default=None, exclude_if=lambda value: value is None)
+    fallback_task: RolloutClosure | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    fallback_base: ProviderNativeUsage | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # A partial stream may provide a measured prefix, never a resume baseline.
     value: ProviderNativeUsage | None
     first_snapshot: ProviderNativeUsage | None = None
@@ -71,15 +163,37 @@ class CodexBoundary(_Payload):
 
     @model_validator(mode="after")
     def check(self) -> CodexBoundary:
+        if self.fallback_task and (
+            not self.closed
+            or not self.launch_digest
+            or self.rollout
+            or self.scope != "session"
+            or self.bootstrap == bool(self.fallback_task.prior)
+            or self.bootstrap == bool(self.fallback_base)
+        ):
+            raise ValueError("unbound stdout task")
+        if self.fallback_base is not None:
+            _normalize(self.fallback_base)
+            if self.bootstrap or self.rollout or self.scope != "session" or not self.value:
+                raise ValueError("invalid fallback baseline")
+        if self.rollout is not None and (
+            self.rollout.end != self.value
+            or self.rollout.session_key != self.session_key
+            or self.scope != "session"
+            or not self.launch_digest
+            or self.closed != self.rollout.endpoint_closed
+        ):
+            raise ValueError("invalid rollout boundary")
         if self.value is not None:
             _normalize(self.value)
             if (
                 self.session_key is None
                 or self.source_digest is None
-                or not self.envelope
-                or not self.fence
+                or (
+                    not self.rollout
+                    and (not self.envelope or not self.fence or not self.observations)
+                )
                 or not self.ordinal
-                or not self.observations
                 or self.scope == "unverified"
             ):
                 raise ValueError("missing Codex usage evidence")
@@ -125,6 +239,20 @@ def _normalize(native: ProviderNativeUsage) -> NormalizedUsage:
     return normalized
 
 
+def merge_snapshot(left: ProviderNativeUsage, right: ProviderNativeUsage) -> ProviderNativeUsage:
+    """Combine compatible evidence for the same session endpoint, preserving zero."""
+    _normalize(left)
+    _normalize(right)
+    raw = left.model_dump()
+    for name, value in right.model_dump(exclude_none=True).items():
+        if raw[name] is not None and raw[name] != value:
+            raise ValueError("conflicting Codex snapshots")
+        raw[name] = value
+    merged = ProviderNativeUsage.model_validate(raw)
+    _normalize(merged)
+    return merged
+
+
 def difference(current: ProviderNativeUsage, previous: ProviderNativeUsage) -> ProviderNativeUsage:
     _normalize(previous)
     _normalize(current)
@@ -163,15 +291,13 @@ def attribute(
     *,
     reused_origin: bool = False,
 ) -> CodexRevision:
+    complete = current.rollout.complete if current.rollout else current.closed
+
     def revision(code: str | None, contribution: CodexContribution | None = None) -> CodexRevision:
         return CodexRevision(
             boundary_id=current.digest(),
             previous_boundary_id=previous.digest() if previous else None,
-            coverage="unknown"
-            if contribution is None
-            else "complete"
-            if current.closed
-            else "partial",
+            coverage="unknown" if contribution is None else "complete" if complete else "partial",
             diagnostic=code,
             contribution=contribution,
         )
@@ -208,6 +334,62 @@ def attribute(
             )
             if reused_origin or (current.previous_attempt_id and not quota_retry):
                 return revision("codex_unverified_origin")
+        if current.rollout:
+            if (
+                previous
+                and previous.rollout
+                and (
+                    previous.rollout.turn_key == current.rollout.turn_key
+                    or previous.rollout.stop > current.rollout.start
+                    or current.rollout.prior is None
+                    or previous.rollout.prefix.size > current.rollout.prior.size
+                    or (
+                        previous.rollout.prefix.size == current.rollout.prior.size
+                        and previous.rollout.prefix != current.rollout.prior
+                    )
+                )
+            ):
+                return revision("codex_rollout_overlap")
+            try:
+                base = current.rollout.base
+                # A single measurement after a gap establishes the next
+                # endpoint, without demonstrating a zero-cost interval.
+                if current.rollout.closed_after_gap and (
+                    base.input_tokens == value.input_tokens
+                    and base.output_tokens == value.output_tokens
+                ):
+                    return revision("codex_boundary_gap")
+                # An old session snapshot cannot close the immediately
+                # preceding scheduler attempt. Keep the new endpoint for
+                # successors, but charge only a measured in-task difference.
+                if not current.bootstrap and (
+                    not previous or not previous.value or not previous.closed or previous.diagnostic
+                ):
+                    first = current.rollout.first_local
+                    # Repeated quota notifications at one endpoint cannot
+                    # prove a zero-cost retry across an unmeasured interval.
+                    if first is None or (
+                        first.input_tokens == value.input_tokens
+                        and first.output_tokens == value.output_tokens
+                    ):
+                        return revision("codex_boundary_gap")
+                    base = first
+                    complete = False
+                if previous and previous.value:
+                    delta = difference(base, previous.value)
+                    if (
+                        previous.closed
+                        and not previous.diagnostic
+                        and not (delta.input_tokens or delta.output_tokens)
+                    ):
+                        base = merge_snapshot(base, previous.value)
+                if current.first_snapshot is not None:
+                    difference(current.first_snapshot, base)
+                value = difference(value, base)
+            except ValueError:
+                return revision("codex_counter_discontinuity")
+        elif current.bootstrap:
+            pass
         elif (
             not previous
             or not previous.session_key
@@ -227,16 +409,22 @@ def attribute(
         ):
             return revision("codex_boundary_gap")
         else:
+            base = previous.value
+            if current.fallback_base is not None:
+                try:
+                    base = merge_snapshot(base, current.fallback_base)
+                except ValueError:
+                    return revision("codex_rollout_attribution_gap")
             try:
                 if current.first_snapshot is not None:
-                    difference(current.first_snapshot, previous.value)
-                value = difference(value, previous.value)
+                    difference(current.first_snapshot, base)
+                value = difference(value, base)
             except ValueError:
                 return revision("codex_counter_discontinuity")
     return revision(
-        None if current.closed else "codex_partial_boundary",
+        None if complete else "codex_partial_boundary",
         CodexContribution(
-            availability="known" if current.closed else "partial",
+            availability="known" if complete else "partial",
             native=value,
             normalized=_normalize(value),
         ),

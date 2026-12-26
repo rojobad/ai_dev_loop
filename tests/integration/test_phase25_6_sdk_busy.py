@@ -201,6 +201,12 @@ def test_missing_creation_proof_or_unproven_busy_keeps_the_reservation(
     )
     assert state.kind == "blocked"
     assert state.block_reason_kind == reason
+    db = isolated_xdg / "state/ai_dev_loop/engine.sqlite3"
+    if reason == "cursor_sdk_creation_readiness_hold":
+        _assert_unsent_usage(db, 0)
+    else:
+        # An ambiguous send remains an inference even with no recorded handle.
+        _assert_unsent_usage(db, 1, uncertain=True)
     assert int(durable.get("sends", 0)) == 0
     assert reviews == 0
     codex = getattr(state, "codex", None)
@@ -220,6 +226,7 @@ def test_unknown_creation_status_holds_without_cancellation(
     )
     assert state.kind == "blocked"
     assert state.block_reason_kind == "cursor_sdk_creation_readiness_hold"
+    _assert_unsent_usage(isolated_xdg / "state/ai_dev_loop/engine.sqlite3", 0)
     assert durable.get("cancels", []) == []
     assert int(durable.get("sends", 0)) == 0
 
@@ -250,7 +257,9 @@ def test_one_definitive_rejection_resends_the_same_prompt_once(
     assert state.codex.reviews_completed == 1
 
 
+@pytest.mark.parametrize("ending", ["success", "error", "deadline"])
 def test_network_loss_after_an_accepted_run_replays_without_another_send(
+    ending: str,
     git_repo: Path,
     isolated_xdg: Path,
     fake_clis: dict[str, Path],
@@ -268,15 +277,117 @@ def test_network_loss_after_an_accepted_run_replays_without_another_send(
             "FAKE_CURSOR_SDK_FIRST_SEND_MODE": "accept-network",
             "FAKE_CURSOR_SDK_REPLAY_SUCCESS": "1",
             "FAKE_CURSOR_SDK_DISCOVER_UNIQUE_RUN": "1",
+            "FAKE_REPLAY_END": ending,
+            "FAKE_CURSOR_SDK_REPLAY_USAGE_SEQUENCE_JSON": json.dumps(
+                [
+                    dict(
+                        input_tokens=12,
+                        output_tokens=0,
+                        total_tokens=12,
+                        cache_read_tokens=0,
+                        cache_write_tokens=0,
+                    )
+                ]
+            ),
+            "FAKE_CURSOR_SDK_GET_USAGE_JSON": json.dumps(
+                dict(
+                    input_tokens=20,
+                    output_tokens=0,
+                    cache_read_tokens=0,
+                    cache_write_tokens=0,
+                    total_tokens=20,
+                )
+            ),
         },
     )
-    assert state.kind == "completed", getattr(state, "block_reason_kind", state.kind)
+    if ending == "success":
+        assert state.kind == "completed"
+    else:
+        assert state.kind == "blocked"
+        assert state.block_reason_kind == (
+            "cursor_sdk_native_unavailable"
+            if ending == "error"
+            else "cursor_sdk_reconciliation_failed"
+        )
     assert durable["send_attempts"] == 1
     assert int(durable.get("sends", 0)) == 0
-    assert state.cursor.sdk is not None
-    assert state.cursor.sdk.native_run_id == "run-019abc00-1111-4222-8333-888888888888"
-    assert reviews == 1
-    assert state.codex.reviews_completed == 1
+    if ending == "success":
+        assert state.cursor.sdk is not None
+        assert state.cursor.sdk.native_run_id == "run-019abc00-1111-4222-8333-888888888888"
+        assert reviews == 1
+        assert state.codex.reviews_completed == 1
+    else:
+        assert reviews == 0
+    from ai_dev_loop.scheduler.application.token_usage_query import scheduler_usage
+    from ai_dev_loop.scheduler.application.usage_backfill import (
+        UsageBackfillRequest,
+        run_usage_backfill,
+    )
+
+    db = isolated_xdg / "state/ai_dev_loop/engine.sqlite3"
+    root = db.parent / "artifacts"
+    with SqliteSchedulerStore(db).begin_read() as conn:
+        run_id = conn.execute("SELECT run_id FROM scheduler_runs").fetchone()[0]
+    for mode in (None, "check", "apply", "apply"):
+        if mode:
+            result = run_usage_backfill(
+                UsageBackfillRequest(mode, "all", None), db_path=db, artifact_root=root
+            )
+            assert not result.conflicting
+        cursor = next(
+            item
+            for item in scheduler_usage(run_id, db_path=db, artifact_root=root).direct.breakdowns
+            if item.provider == "cursor"
+        )
+        assert (cursor.inference_attempts, cursor.known_total_tokens) == (1, 20)
+    if ending == "deadline":
+        import sqlite3
+
+        from ai_dev_loop.integration_api.process_output_auth import authenticate_process_attempt
+        from ai_dev_loop.scheduler.application.cursor_usage import discovery_receipt
+        from ai_dev_loop.scheduler.infrastructure.readonly_protected_artifacts import (
+            ReadOnlyProtectedArtifactStore,
+        )
+
+        artifacts = ReadOnlyProtectedArtifactStore(root)
+        with SqliteSchedulerStore(db).begin_read() as conn:
+            attempt = conn.execute("""SELECT a.*,e.effect_kind FROM scheduler_attempts a
+                JOIN scheduler_effects e USING(dispatch_id)
+                WHERE e.effect_kind='cursor.reconcile_sdk_run'""").fetchone()
+            authenticated = authenticate_process_attempt(
+                artifacts.run_root(run_id), attempt, effect_kind=attempt["effect_kind"]
+            )
+        outcome = authenticated.outcome
+        assert outcome and outcome["usage_replay_interrupted"]
+        receipt = artifacts.read_verified_bytes(
+            run_id,
+            f"usage/discovery/{attempt['attempt_id']}.json",
+            expected_sha256=outcome["usage_discovery_sha256"],
+        )
+        metadata = json.loads(
+            artifacts.read_verified_bytes(
+                run_id, outcome["metadata_path"], expected_sha256=outcome["metadata_sha256"]
+            )
+        )
+        assert metadata["usage"]["total_tokens"] == 20
+        assert receipt == discovery_receipt(
+            authenticated.invocation, metadata["native_run_id"], metadata["usage"]
+        )
+        assert receipt != discovery_receipt(
+            authenticated.invocation, "unrelated", metadata["usage"]
+        )
+        copy = tmp_path / "discovery.db"
+        with sqlite3.connect(db) as src, sqlite3.connect(copy) as dst:
+            src.backup(dst)
+            dst.execute("DELETE FROM scheduler_usage_observations WHERE provider='cursor'")
+            dst.execute("DELETE FROM scheduler_usage_attempt_facts WHERE provider='cursor'")
+        for _ in range(2):
+            result = run_usage_backfill(
+                UsageBackfillRequest("apply", "all", None), db_path=copy, artifact_root=root
+            )
+            assert not result.conflicting
+            report = scheduler_usage(run_id, db_path=copy, artifact_root=tmp_path / "absent").direct
+            assert (report.inference_attempts, report.known_total_tokens) == (1, 20)
 
 
 @pytest.mark.parametrize("selected_umask", [0o022, 0o077])
@@ -477,6 +588,7 @@ def test_resolved_pre_send_interruption_sends_one_initial_prompt(
     assert state.cursor.sdk.native_run_id == "run-019abc00-1111-4222-8333-555555555555"
     assert reviews == 1
     db = isolated_xdg / "state/ai_dev_loop/engine.sqlite3"
+    _assert_unsent_usage(db, 1)
     persisted = SqliteSchedulerStore(db)
     with persisted.begin_read() as conn:
         run_id = str(conn.execute("SELECT run_id FROM scheduler_runs").fetchone()[0])
@@ -500,7 +612,9 @@ def test_resolved_pre_send_interruption_sends_one_initial_prompt(
     assert str(payload["record_path"]).endswith("record-v2.json")
 
 
+@pytest.mark.parametrize("foreign", [False, True])
 def test_abort_after_pre_send_interruption_sends_nothing(
+    foreign: bool,
     git_repo: Path,
     isolated_xdg: Path,
     fake_clis: dict[str, Path],
@@ -518,6 +632,27 @@ def test_abort_after_pre_send_interruption_sends_nothing(
         durable = json.loads(store_path.read_text(encoding="utf-8"))
         if not durable.get("cancels") or int(durable.get("sends", 0)) != 0:
             return
+        if foreign:
+            durable["runs"].append(
+                {
+                    **durable["runs"][0],
+                    "id": "run-019abc00-1111-4222-8333-222222222222",
+                    "status": "finished",
+                }
+            )
+            store_path.write_text(json.dumps(durable))
+            monkeypatch.setenv(
+                "FAKE_CURSOR_SDK_GET_USAGE_JSON",
+                json.dumps(
+                    dict(
+                        input_tokens=20,
+                        output_tokens=0,
+                        cache_read_tokens=0,
+                        cache_write_tokens=0,
+                        total_tokens=20,
+                    )
+                ),
+            )
         receipt = tick._run_abort.abort_run(run_id)
         assert receipt.abort_persisted is True
         aborted["done"] = True
@@ -537,6 +672,7 @@ def test_abort_after_pre_send_interruption_sends_nothing(
     assert durable["cancels"] == ["run-019abc00-1111-4222-8333-777777777777"]
     assert reviews == 0
     db = isolated_xdg / "state/ai_dev_loop/engine.sqlite3"
+    _assert_unsent_usage(db, 0)
     persisted = SqliteSchedulerStore(db)
     with persisted.begin_read() as conn:
         run_id = str(conn.execute("SELECT run_id FROM scheduler_runs").fetchone()[0])
@@ -648,3 +784,34 @@ def test_lost_published_v2_envelope_does_not_start_another_reconciliation(
     assert seen["reconciliations"] == 1
     assert state.kind == "completed", (state.kind, getattr(state, "block_reason_kind", None))
     assert int(durable["sends"]) == 1
+
+
+def _assert_unsent_usage(db, expected, *, uncertain=False):
+    from ai_dev_loop.scheduler.application.token_usage_query import scheduler_usage
+    from ai_dev_loop.scheduler.application.usage_backfill import (
+        UsageBackfillRequest,
+        run_usage_backfill,
+    )
+
+    root = db.parent / "artifacts"
+    for mode in (None, "check", "apply", "apply"):
+        if mode:
+            assert (
+                run_usage_backfill(
+                    UsageBackfillRequest(mode, "all", None), db_path=db, artifact_root=root
+                ).conflicting
+                == 0
+            )
+        with SqliteSchedulerStore(db).begin_read() as conn:
+            rows = conn.execute(
+                "SELECT run_id,coverage FROM scheduler_usage_attempt_facts WHERE provider='cursor' ORDER BY rowid"
+            ).fetchall()
+            assert len(rows) == (1 if uncertain else 1 + expected)
+            assert rows[0]["coverage"] == ("unknown" if uncertain else "not_applicable")
+        direct = scheduler_usage(rows[0]["run_id"], db_path=db, artifact_root=root).direct
+        if expected == 0:
+            assert direct.known_total_tokens is None
+        assert (
+            sum(item.inference_attempts for item in direct.breakdowns if item.provider == "cursor")
+            == expected
+        )

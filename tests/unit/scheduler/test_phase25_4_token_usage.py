@@ -67,6 +67,26 @@ def test_u01_codex_rejects_non_strict_or_contradictory_counters(payload: object)
         normalize_codex_usage(payload)
 
 
+def test_u01_cursor_rejects_privacy_safe_stream_rejection_flag() -> None:
+    payload = {
+        "input_tokens": 10,
+        "output_tokens": 20,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "total_tokens": 30,
+        "rejected": True,
+    }
+    with pytest.raises(ValueError, match="rejected"):
+        normalize_cursor_usage(payload)
+    omitted = dict(payload)
+    omitted.pop("rejected")
+    native, normalized = normalize_cursor_usage(omitted)
+    assert native.total_tokens == 30
+    assert normalized.total_tokens == 30
+    zero = dict(omitted, reasoning_tokens=0)
+    assert normalize_cursor_usage(zero)[0].reasoning_tokens == 0
+
+
 def test_u01_publication_is_idempotent_partial_aware_and_conflict_safe(tmp_path) -> None:
     store = ProtectedArtifactStore(tmp_path / "artifacts")
     run_id = "run-usage"

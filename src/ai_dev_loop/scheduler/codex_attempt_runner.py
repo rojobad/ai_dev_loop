@@ -373,6 +373,7 @@ def _run_codex_review(
     codex_env["AI_DEV_LOOP_REVIEW_PROMPT_WITNESS_ROOT"] = str(run_root)
     codex_env["AI_DEV_LOOP_REVIEW_PROMPT_REL"] = prompt_rel
     codex_env["AI_DEV_LOOP_REVIEW_EVIDENCE_REL"] = evidence_rel
+    usage_start = datetime.now(UTC)
     process = run_process_streaming(
         args,
         cwd=repository_root,
@@ -387,6 +388,7 @@ def _run_codex_review(
         drain_after_limit=True,
         incremental_file_capture=True,
     )
+    usage_stop = datetime.now(UTC)
     # ``--output-last-message`` is written by the Codex child rather than by
     # our atomic writers. Harden it before it can become protected recovery
     # authority or be hashed into the completion outcome.
@@ -453,6 +455,9 @@ def _run_codex_review(
     atomic_write_json(metadata_path, metadata, sensitive=True)
     events_sha256 = sha256_file(events_path) if events_path.is_file() else ""
     usage_capture = capture_codex_usage_safely(
+        invocation=evidence,
+        start=usage_start,
+        stop=usage_stop,
         session_id=bootstrap_session_id or resume_session_id,
         run_root=run_root,
         run_id=run_id,

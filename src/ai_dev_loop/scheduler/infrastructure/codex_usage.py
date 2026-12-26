@@ -56,6 +56,22 @@ def historical(conn: sqlite3.Connection, attempt_id: str) -> bool:
     )
 
 
+def last_rollout_boundary(
+    conn: sqlite3.Connection, key: str
+) -> tuple[CodexBoundary, CodexRevision] | None:
+    row = conn.execute(
+        """SELECT b.attempt_id FROM scheduler_codex_usage_boundaries b
+           JOIN scheduler_codex_usage_revisions r USING(boundary_id)
+           JOIN scheduler_codex_usage_active s ON s.revision_id=r.revision_id
+           JOIN scheduler_attempts a ON a.attempt_id=b.attempt_id
+           WHERE b.session_key=? AND (json_type(b.payload, '$.rollout')='object'
+               OR json_type(b.payload, '$.fallback_task')='object')
+           ORDER BY a.rowid DESC LIMIT 1""",
+        (key,),
+    ).fetchone()
+    return selected(conn, row[0]) if row else None
+
+
 def predecessor(conn: sqlite3.Connection, attempt_id: str) -> str | None:
     # One live attempt per run. Within each run ledger insertion precedes
     # publication, even on the same clock tick, dispatch or review iteration.

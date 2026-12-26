@@ -765,19 +765,30 @@ class CursorSdkAdapter:
                 return "[redacted-depth]"
             if isinstance(item, dict):
                 result: dict[str, object] = {}
+                rejected = False
                 for key, child in item.items():
                     name = str(key)
+                    if name == "rejected":
+                        # Provider data cannot replace or manufacture the
+                        # adapter's validation outcome.
+                        continue
                     if name in _SAFE_NUMERIC_USAGE_FIELDS:
                         # Exact provider counter names are the sole exception to
                         # the broad secret-token key filter.  Preserve their raw
                         # scalar type so strict validation can reject malformed
                         # numeric values; no string or nested value passes it.
+                        # A dropped non-numeric counter still has to remain
+                        # distinguishable from an omitted optional category.
                         if child is None or isinstance(child, (int, float, bool)):
                             result[name] = child
+                        else:
+                            rejected = True
                         continue
                     if any(token in name.lower() for token in ("api_key", "token", "secret")):
                         continue
                     result[name] = clean(child, depth=depth + 1)
+                if rejected:
+                    result["rejected"] = True
                 return result
             if isinstance(item, (list, tuple)):
                 return [clean(child, depth=depth + 1) for child in item]

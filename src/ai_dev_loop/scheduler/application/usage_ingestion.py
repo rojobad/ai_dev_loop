@@ -6,7 +6,7 @@ import json
 import sqlite3
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal, cast
 
@@ -15,11 +15,22 @@ from ai_dev_loop.integration_api.process_output_auth import (
     ProcessOutputIntegrityError,
     authenticate_process_attempt,
 )
-from ai_dev_loop.scheduler.application.codex_usage import authenticated_key, materialize
+from ai_dev_loop.scheduler.application.codex_usage import (
+    authenticated_key,
+    freeze_stopped_rollout,
+    materialize,
+    stopped_rollout,
+)
 from ai_dev_loop.scheduler.application.contracts import (
     SchedulerEngineError,
     SchedulerEngineErrorKind,
     usage_statistics_corrupt,
+)
+from ai_dev_loop.scheduler.application.cursor_usage import (
+    confirmed_unsent,
+    direct_unsent,
+    interrupted_sdk_usage,
+    restore_publication,
 )
 from ai_dev_loop.scheduler.application.token_usage_query import (
     _INFERENCE_EFFECTS,
@@ -34,7 +45,18 @@ from ai_dev_loop.scheduler.domain.cursor_contract import (
     RECONCILE_CURSOR_SDK_RUN_EFFECT_KIND,
     RUN_CURSOR_TURN_EFFECT_KIND,
 )
-from ai_dev_loop.scheduler.domain.token_usage import UsageObservationV1
+from ai_dev_loop.scheduler.domain.token_usage import (
+    CursorEvidence,
+    CursorParts,
+    CursorReasoningConflict,
+    ProviderNativeUsage,
+    UsageObservationV1,
+    confirm_cursor_usage,
+    cursor_event_union,
+    cursor_extends,
+    cursor_reasoning_fits,
+    usage_observation_id,
+)
 from ai_dev_loop.scheduler.domain.usage_facts import (
     USAGE_FACT_SCHEMA_VERSION,
     UsageBindingKind,
@@ -102,6 +124,8 @@ class _ObservationWrite:
     completion_fence_id: str | None
     binding_kind: UsageBindingKind
     binding_sha256: str
+    parts: CursorParts | None = None
+    cumulative: bool = False
 
 
 @dataclass(frozen=True)
@@ -115,6 +139,7 @@ class _FactWrite:
     binding_kind: UsageBindingKind
     binding_sha256: str
     import_origin: UsageImportOrigin
+    stopped_receipt: str | None = None
 
 
 def settle_ingested_attempt_usage(
@@ -124,6 +149,7 @@ def settle_ingested_attempt_usage(
     *,
     attempt_id: str,
     now: datetime,
+    stopped_at: datetime | None = None,
 ) -> None:
     """Record facts or a stats-only obligation before this ingest can be settled."""
 
@@ -131,7 +157,14 @@ def settle_ingested_attempt_usage(
         return
     wrote = False
     try:
-        wrote = _settle_inside(store, artifacts, conn, attempt_id=attempt_id, now=now)
+        wrote = _settle_inside(
+            store,
+            artifacts,
+            conn,
+            attempt_id=attempt_id,
+            now=now,
+            stopped_at=stopped_at,
+        )
     except UsageIngestionBarrier:
         raise
     except sqlite3.Error:
@@ -175,6 +208,28 @@ def settle_ingested_attempt_usage(
         store.usage_ingestion_barrier = None
         return
     store.schedule_after_commit(lambda: acknowledge_settled_usage(store, now))
+
+
+def _finish_stopped_usage(
+    store: SqliteSchedulerStore, artifacts: ProtectedArtifactStore, attempt_id: str, now: datetime
+) -> None:
+    with store.begin_immediate() as conn:
+        pending = store.get_usage_attempt_fact(conn, attempt_id)
+        if not pending or pending["settlement_status"] != "pending":
+            return
+        if _WRITE_FAILED_DIAGNOSTIC in _diagnostic_codes(pending):
+            attempt = store.get_attempt_by_id(conn, attempt_id)
+            if attempt is not None:
+                stopped_rollout(artifacts, attempt, pending)
+            return
+        wrote = _settle_inside(
+            store, artifacts, conn, attempt_id=attempt_id, logical_attempt_id=attempt_id, now=now
+        )
+        if wrote and store.usage_ingestion_barrier == "before_commit":
+            store.usage_ingestion_barrier = None
+            raise UsageIngestionBarrier("before_commit")
+    if wrote:
+        acknowledge_settled_usage(store, now)
 
 
 def acknowledge_settled_usage(store: SqliteSchedulerStore, now: datetime) -> None:
@@ -246,6 +301,229 @@ def merge_usage_snapshot(
     results: list[UsageWriteResult] = []
     kept_ids: list[str] = []
     conflict = False
+    existing = store.get_usage_attempt_fact(conn, fact.payload.logical_attempt_id)
+    replaced = False
+    if existing is not None and fact.payload.provider == "cursor":
+        prior = _validated_fact_payload(existing)
+        if prior.settlement_status == "conflict":
+            return "conflict"
+        # An authenticated contradiction can leave no numeric observation.
+        # That settled unknown is as final as a conflicting measured prefix.
+        if (
+            prior.settlement_status == "settled"
+            and "conflicting_cursor_usage_evidence" in prior.diagnostic_codes
+        ):
+            return "replayed"
+        invalid = "invalid_cursor_usage_evidence"
+        if invalid in prior.diagnostic_codes and invalid not in fact.payload.diagnostic_codes:
+            fact = replace(
+                fact,
+                payload=fact.payload.model_copy(
+                    update={
+                        "diagnostic_codes": safe_diagnostic_codes(
+                            [*fact.payload.diagnostic_codes, invalid]
+                        )
+                    }
+                ),
+            )
+
+        if prior.observation_ids and observations:
+
+            def replay() -> UsageWriteResult:
+                # Equal counters need no revision. A newly verified malformed
+                # terminal still belongs to the logical fact.
+                if (
+                    invalid in fact.payload.diagnostic_codes
+                    and invalid not in prior.diagnostic_codes
+                ):
+                    return _retain_diagnostic(store, conn, existing, now_text, invalid)
+                return "replayed"
+
+            if len(observations) != 1 or len(prior.observation_ids) != 1:
+                raise ValueError("ambiguous SDK usage")
+            stored = store.get_usage_observation(conn, prior.observation_ids[0])
+            if stored is None:
+                raise usage_statistics_corrupt()
+            previous = UsageObservationCountersV1.model_validate_json(
+                _observation_semantic_json(stored)
+            )
+            if canonical_sha256(previous.semantic_payload()) != stored["payload_sha256"]:
+                raise usage_statistics_corrupt()
+            candidate = observations[0]
+
+            # Preserve the prefix row and select one immutable extended snapshot.
+            # A stale replay can never add its prefix to the cumulative result.
+            def revision_key_for(
+                counters: UsageObservationCountersV1, events: CursorParts | None
+            ) -> str:
+                identity: list[object] = [
+                    candidate.native_key,
+                    counters.native.model_dump(),
+                    counters.availability,
+                ]
+                if events:
+                    identity.append(
+                        {key: value.model_dump(exclude_none=True) for key, value in events.items()}
+                    )
+                return "sdk-total-" + canonical_sha256(identity)
+
+            provenance = json.loads(stored["provenance_json"])
+            prior_parts = {
+                k: ProviderNativeUsage.model_validate(v)
+                for k, v in provenance.get("cursor_events", {}).items()
+            }
+            revised = stored["native_key"] == revision_key_for(previous, prior_parts)
+            if not revised and stored["native_key"] != candidate.native_key:
+                raise ValueError("conflicting SDK identity")
+            prior_cumulative = not prior_parts or provenance.get("cursor_cumulative", False)
+            if prior_parts:
+                offsets = json.loads(stored["source_event_offsets"])
+                aggregate = cursor_event_union({}, prior_parts)[1]
+                if (
+                    set(prior_parts) not in (set(offsets), {canonical_sha256(o) for o in offsets})
+                    or (not prior_cumulative and aggregate != previous.native)
+                    or (
+                        prior_cumulative
+                        and (
+                            not cursor_extends(aggregate, previous.native, promote=True)
+                            or not cursor_reasoning_fits(prior_parts, previous.native)
+                        )
+                    )
+                ):
+                    raise usage_statistics_corrupt()
+            incoming = candidate.parts or {}
+            cumulative = candidate.cumulative or not incoming
+            same = previous.native == candidate.counters.native
+            # A read worker can be the first publisher with counters. Replaying
+            # that original observation is not an extension of its own prefix.
+            if (
+                candidate.import_origin == "reconciliation"
+                and prior.settlement_status == fact.payload.settlement_status == "settled"
+                and prior.coverage == fact.payload.coverage == "partial"
+                and not revised
+                and previous == candidate.counters
+                and prior_parts == incoming
+                and prior_cumulative == cumulative
+                and stored["publisher_attempt_id"] == candidate.publisher_attempt_id
+                and stored["source_dispatch_id"] == candidate.source_dispatch_id
+                and stored["source_digest"] == candidate.source_digest
+                and stored["source_relative_path"] == candidate.source_relative_path
+                and stored["binding_sha256"] == candidate.binding_sha256
+            ):
+                return replay()
+            # A contradictory terminal may still accompany new, verified
+            # event offsets. Only extend an event-only partial prefix.
+            if fact.payload.settlement_status == "conflict" and (
+                previous.availability != "partial"
+                or prior_cumulative
+                or cumulative
+                or not incoming.keys() - prior_parts.keys()
+            ):
+                return _retain_conflict(store, conn, existing, now_text)
+            if revised or previous.availability == "known":
+                # Older publications can be replayed after promotion. Even then
+                # an offset cannot change its counters.
+                try:
+                    covered = (
+                        not incoming or cursor_event_union(prior_parts, incoming)[0] == prior_parts
+                    )
+                except ValueError:
+                    return _retain_conflict(store, conn, existing, now_text)
+                if (
+                    (
+                        candidate.counters.availability == "partial"
+                        or previous.availability == "known"
+                    )
+                    and (
+                        same
+                        or cursor_extends(candidate.counters.native, previous.native, promote=True)
+                    )
+                    and covered
+                ):
+                    return replay()
+            if candidate.import_origin == "reconciliation" and previous.availability == "partial":
+                try:
+                    if cumulative:
+                        union, native, normalized = confirm_cursor_usage(
+                            previous.native, candidate.counters.native, prior_parts, incoming
+                        )
+                    elif prior_cumulative:
+                        confirm_cursor_usage(
+                            candidate.counters.native, previous.native, prior_parts, incoming
+                        )
+                        return replay()
+                    else:
+                        union, native, normalized = cursor_event_union(prior_parts, incoming)
+                        if union == prior_parts:
+                            return replay()
+                except CursorReasoningConflict as exc:
+                    if prior_cumulative:
+                        return _retain_conflict(store, conn, existing, now_text)
+                    union, native, normalized = exc.events, exc.native, exc.normalized
+                    cumulative = False
+                    candidate = replace(
+                        candidate,
+                        counters=candidate.counters.model_copy(
+                            update={"availability": "partial", "capture_complete": False}
+                        ),
+                    )
+                    fact = replace(
+                        fact,
+                        payload=fact.payload.model_copy(
+                            update={
+                                "coverage": "partial",
+                                "settlement_status": "conflict",
+                                "diagnostic_codes": safe_diagnostic_codes(
+                                    [
+                                        *fact.payload.diagnostic_codes,
+                                        "conflicting_cursor_usage_evidence",
+                                    ]
+                                ),
+                            }
+                        ),
+                    )
+                except ValueError:
+                    return _retain_conflict(store, conn, existing, now_text)
+                if not cumulative:
+                    fact = replace(
+                        fact,
+                        source_paths=(
+                            *json.loads(existing["source_paths"]),
+                            *fact.source_paths,
+                        ),
+                        source_digests=(
+                            *json.loads(existing["source_digests"]),
+                            *fact.source_digests,
+                        ),
+                    )
+                candidate = replace(
+                    candidate,
+                    parts=union,
+                    cumulative=cumulative,
+                    source_event_offsets=tuple(union),
+                    counters=candidate.counters.model_copy(
+                        update={"native": native, "normalized": normalized}
+                    ),
+                )
+                revision_key = revision_key_for(candidate.counters, candidate.parts)
+                identity = usage_observation_id(
+                    provider="cursor",
+                    role=candidate.role,
+                    scheduler_attempt_id=candidate.logical_attempt_id,
+                    native_key=revision_key,
+                )
+                observations = (
+                    replace(
+                        candidate,
+                        native_key=revision_key,
+                        counters=candidate.counters.model_copy(update={"observation_id": identity}),
+                    ),
+                )
+                replaced = True
+            elif revised:
+                if same:
+                    return replay()
+                raise ValueError("conflicting SDK result")
     for observation in observations:
         result = _merge_observation(store, conn, observation, now_text=now_text)
         results.append(result)
@@ -253,8 +531,7 @@ def merge_usage_snapshot(
             conflict = True
         else:
             kept_ids.append(observation.counters.observation_id)
-    existing = store.get_usage_attempt_fact(conn, fact.payload.logical_attempt_id)
-    if existing is not None:
+    if existing is not None and not replaced:
         for item in json.loads(str(existing["fact_payload"])).get("observation_ids", []):
             if isinstance(item, str) and item not in kept_ids:
                 kept_ids.append(item)
@@ -299,6 +576,7 @@ def _settle_inside(
     attempt_id: str,
     now: datetime,
     logical_attempt_id: str | None = None,
+    stopped_at: datetime | None = None,
 ) -> bool:
     attempt = store.get_attempt_by_id(conn, attempt_id)
     if attempt is None:
@@ -315,6 +593,22 @@ def _settle_inside(
     status = str(attempt["status"])
     if status not in _TERMINAL_STATUSES:
         return False
+    interrupted = (
+        attempt["component"] in ("codex", "codex_implementer")
+        and status in ("uncertain", "cancelled")
+        and not attempt["completion_envelope_sha256"]
+        and store._user_version(conn) >= CODEX_USAGE_SCHEMA_VERSION
+    )
+    if interrupted:
+        previous = store.get_usage_attempt_fact(conn, attempt_id)
+        if previous is None and stopped_at is None:
+            # Cancellation can precede the first authoritative stop observation.
+            return False
+        if previous and (
+            logical_attempt_id is None
+            or _validated_fact_payload(previous).settlement_status != "pending"
+        ):
+            return False
     readonly = ReadOnlyProtectedArtifactStore(artifacts.artifact_root)
     try:
         run_root = readonly.run_root(str(attempt["run_id"]))
@@ -339,6 +633,38 @@ def _settle_inside(
             # subsequent counter savepoint rolls back to a pending obligation.
             with _statistics_savepoint(conn):
                 remember_identity(conn, attempt_id, key)
+    frozen = None
+    if interrupted and authenticated is not None and not authenticated.outcome:
+        if previous is None and stopped_at is not None:
+            receipt = freeze_stopped_rollout(attempt, authenticated.invocation, stopped_at)
+            # Publish only after the authenticated cutoff has committed. All
+            # stopped-worker callers share this boundary, including abort.
+            store.schedule_after_commit(
+                lambda: _finish_stopped_usage(store, artifacts, attempt_id, now)
+            )
+            try:
+                _write_classified_without_counters(
+                    store,
+                    conn,
+                    attempt=attempt,
+                    publisher_attempt_id=attempt_id,
+                    now=now,
+                    coverage=None,
+                    settlement="pending",
+                    diagnostic="codex_stopped_pending",
+                    import_origin="ingestion",
+                    configured_model=None,
+                    receipt=receipt,
+                )
+            except sqlite3.Error:
+                # A pre-INSERT failure leaves no row to reopen. Pass the same
+                # frozen bytes to the fallback, including an empty capture.
+                _retain_statistics_write_obligation(
+                    store, conn, publisher_attempt_id=attempt_id, now=now, receipt=receipt
+                )
+            return False
+        if previous is not None:
+            frozen = stopped_rollout(artifacts, attempt, previous)
     with _statistics_savepoint(conn):
         if authenticated is None:
             return _write_ledger_obligation(
@@ -356,9 +682,79 @@ def _settle_inside(
             attempt=attempt,
             effect=effect,
             authenticated=authenticated,
+            frozen=frozen,
             logical_attempt_id=logical_attempt_id,
             now=now,
         )
+
+
+def _merge_interrupted_checkpoint(
+    store: SqliteSchedulerStore,
+    conn: sqlite3.Connection,
+    logical: sqlite3.Row,
+    checkpoint: tuple[UsageObservationV1, CursorEvidence],
+    configured_model: str | None,
+    now: datetime,
+) -> None:
+    """Install the journal prefix before a read worker can confirm or contradict it."""
+    item, parts = checkpoint
+    if (
+        item.scheduler_attempt_id != logical["attempt_id"]
+        or item.run_id != logical["run_id"]
+        or item.source_dispatch_id != logical["dispatch_id"]
+    ):
+        raise ValueError("unbound Cursor checkpoint")
+    previous = store.get_usage_attempt_fact(conn, item.scheduler_attempt_id)
+    if previous and _validated_fact_payload(previous).observation_ids:
+        return
+    kind, digest = _binding(logical)
+    fence = _fence(logical)
+    origin: UsageImportOrigin = (
+        "ingestion" if item.publisher_attempt_id == item.scheduler_attempt_id else "reconciliation"
+    )
+    write = _observation_write(
+        item,
+        parts=parts,
+        publisher_attempt_id=item.publisher_attempt_id,
+        import_origin=origin,
+        completion_fence_id=fence,
+        binding_kind=kind,
+        binding_sha256=digest,
+    )
+    payload = UsageFactPayloadV1(
+        logical_attempt_id=item.scheduler_attempt_id,
+        run_id=item.run_id,
+        provider="cursor",
+        role=item.role,
+        stage=item.stage,
+        configured_model=configured_model,
+        terminal_status=_terminal_status(str(logical["status"])),
+        coverage="complete" if item.capture_complete else "partial",
+        settlement_status="conflict" if parts.conflict else "settled",
+        diagnostic_codes=(
+            "cursor_usage_journal_recovered",
+            *(("conflicting_cursor_usage_evidence",) if parts.conflict else ()),
+            *(("invalid_cursor_usage_evidence",) if parts.invalid else ()),
+        ),
+        import_origin=origin,
+    )
+    merge_usage_snapshot(
+        store,
+        conn,
+        fact=_FactWrite(
+            payload=payload,
+            source_paths=(write.source_relative_path,),
+            source_digests=(write.source_digest,),
+            publisher_attempt_id=item.publisher_attempt_id,
+            source_dispatch_id=item.source_dispatch_id,
+            completion_fence_id=fence,
+            binding_kind=kind,
+            binding_sha256=digest,
+            import_origin=origin,
+        ),
+        observations=(write,),
+        now=now,
+    )
 
 
 def _settle_authenticated(
@@ -369,6 +765,7 @@ def _settle_authenticated(
     attempt: sqlite3.Row,
     effect: sqlite3.Row,
     authenticated: AuthenticatedProcessAttempt,
+    frozen: dict[str, object] | None,
     logical_attempt_id: str | None,
     now: datetime,
 ) -> bool:
@@ -396,8 +793,7 @@ def _settle_authenticated(
     if (
         effect_kind == RUN_CURSOR_TURN_EFFECT_KIND
         and outcome is not None
-        and outcome.get("failure_kind") == "cursor_sdk_preflight_failed"
-        and not outcome.get("native_run_id")
+        and direct_unsent(readonly, invocation, outcome)
     ):
         return _write_classified_without_counters(
             store,
@@ -439,8 +835,42 @@ def _settle_authenticated(
     )
     if projected is None:
         return False
-    diagnostics = list(safe_diagnostic_codes((outcome or {}).get("usage_diagnostics", [])))
+    if effect_kind == RECONCILE_CURSOR_SDK_RUN_EFFECT_KIND and confirmed_unsent(
+        readonly, invocation, outcome or {}, source_attempt_id, str(logical["dispatch_id"])
+    ):
+        return _write_classified_without_counters(
+            store,
+            conn,
+            attempt=logical,
+            publisher_attempt_id=attempt_id,
+            now=now,
+            coverage="not_applicable",
+            settlement="settled",
+            diagnostic=None,
+            import_origin="reconciliation",
+            configured_model=projected.configured_model,
+        )
+    diagnostics: list[str] = []
+    if (
+        effect_kind == RECONCILE_CURSOR_SDK_RUN_EFFECT_KIND
+        and outcome
+        and "usage_observations" not in outcome
+    ):
+        try:
+            outcome = restore_publication(
+                readonly,
+                invocation,
+                outcome,
+                source=source_attempt_id,
+                dispatch=str(logical["dispatch_id"]),
+                run=str(logical["run_id"]),
+            )
+        except Exception:
+            diagnostics.append("cursor_usage_checkpoint_invalid")
+    diagnostics.extend(safe_diagnostic_codes((outcome or {}).get("usage_diagnostics", [])))
+    parts = CursorEvidence()
     observations, incomplete = _load_published_observations(
+        event_parts=parts,
         artifacts=readonly,
         publisher=projected if effect_kind in _INFERENCE_EFFECTS else None,
         publisher_attempt_id=attempt_id,
@@ -451,6 +881,125 @@ def _settle_authenticated(
         attempts={projected.attempt_id: projected},
         diagnostics=diagnostics,
     )
+    recovered = None
+    if projected.provider == "cursor":
+        # A cancelled source can lack a completion envelope. Its authenticated
+        # reconciliation intent still pins the journal, independently of any
+        # terminal usage published by that same read worker.
+        if source_attempt_id != attempt_id and not logical_auth.outcome:
+            prefix_parts = CursorEvidence()
+            try:
+                prefix = interrupted_sdk_usage(
+                    readonly,
+                    invocation,
+                    outcome or {},
+                    publisher=attempt_id,
+                    source=projected.attempt_id,
+                    dispatch=projected.dispatch_id,
+                    run_id=projected.run_id,
+                    event_parts=prefix_parts,
+                )
+            except Exception:
+                diagnostics.append("cursor_usage_checkpoint_invalid")
+            else:
+                if prefix_parts.invalid:
+                    diagnostics.append("invalid_cursor_usage_evidence")
+                if prefix_parts.conflict and not prefix:
+                    # Contradictory offsets can leave no usable counters. The
+                    # journal still disqualifies a later native confirmation.
+                    existing = store.get_usage_attempt_fact(conn, source_attempt_id)
+                    if existing and _validated_fact_payload(existing).observation_ids:
+                        _retain_conflict(store, conn, existing, encode_utc_instant(now))
+                        return True
+                    return _write_classified_without_counters(
+                        store,
+                        conn,
+                        attempt=logical,
+                        publisher_attempt_id=source_attempt_id,
+                        now=now,
+                        coverage="unknown",
+                        settlement="settled",
+                        diagnostic="conflicting_cursor_usage_evidence",
+                        import_origin="ingestion",
+                        configured_model=projected.configured_model,
+                        extra_diagnostics=("invalid_cursor_usage_evidence",)
+                        if prefix_parts.invalid
+                        else (),
+                    )
+                if prefix:
+                    _merge_interrupted_checkpoint(
+                        store,
+                        conn,
+                        logical,
+                        (prefix, prefix_parts),
+                        projected.configured_model,
+                        now,
+                    )
+        elif (
+            not observations
+            and not incomplete
+            and (outcome or {}).get("failure_kind")
+            in ("cursor_sdk_worker_lost", "cursor_sdk_native_run_uncertain")
+        ):
+            try:
+                recovered = interrupted_sdk_usage(
+                    readonly,
+                    invocation,
+                    outcome or {},
+                    publisher=attempt_id,
+                    source=projected.attempt_id,
+                    dispatch=projected.dispatch_id,
+                    run_id=projected.run_id,
+                    event_parts=parts,
+                )
+                if recovered:
+                    observations.append(recovered)
+                    diagnostics.append("cursor_usage_journal_recovered")
+            except Exception:
+                diagnostics.append("cursor_usage_checkpoint_invalid")
+    if parts.invalid:
+        diagnostics.append("invalid_cursor_usage_evidence")
+    if parts.conflict:
+        diagnostics.append("conflicting_cursor_usage_evidence")
+    if (
+        attempt_id != source_attempt_id
+        and "conflicting_cursor_usage_evidence" in diagnostics
+        and not parts.events
+    ):
+        existing = store.get_usage_attempt_fact(conn, source_attempt_id)
+        if existing:
+            prior = _validated_fact_payload(existing)
+            if prior.observation_ids:
+                _retain_conflict(store, conn, existing, encode_utc_instant(now))
+                return True
+            if prior.settlement_status == "settled" and prior.coverage == "unknown":
+                _retain_diagnostic(
+                    store,
+                    conn,
+                    existing,
+                    encode_utc_instant(now),
+                    "conflicting_cursor_usage_evidence",
+                )
+                return True
+    if not observations and (attempt_id != source_attempt_id or projected.provider == "cursor"):
+        # A read worker with no additional evidence cannot downgrade the
+        # source or replace an outstanding obligation to ingest another result.
+        existing = store.get_usage_attempt_fact(conn, source_attempt_id)
+        if existing is not None and _validated_fact_payload(existing).observation_ids:
+            if attempt_id != source_attempt_id and "invalid_cursor_usage_evidence" in diagnostics:
+                _retain_diagnostic(
+                    store, conn, existing, encode_utc_instant(now), "invalid_cursor_usage_evidence"
+                )
+                return True
+            if attempt_id != source_attempt_id or not outcome:
+                return False
+            if (
+                existing["publisher_attempt_id"] != source_attempt_id
+                and not incomplete
+                and outcome.get("usage_observations", []) == []
+                and "conflicting_cursor_usage_evidence" not in diagnostics
+            ):
+                return False
     raw_bindings = (outcome or {}).get("usage_observations", [])
     bound_count = (
         sum(1 for item in raw_bindings if isinstance(item, dict))
@@ -506,6 +1055,7 @@ def _settle_authenticated(
             writes.append(
                 _observation_write(
                     item,
+                    parts=parts,
                     publisher_attempt_id=attempt_id,
                     import_origin=origin,
                     completion_fence_id=fence,
@@ -535,7 +1085,9 @@ def _settle_authenticated(
         diagnostics.append("usage_source_debt")
     else:
         contribution_complete = _published_contribution_complete(outcome)
-        if recovered_gap and historical_complete:
+        if recovered is not None:
+            contribution_complete = recovered.capture_complete
+        elif recovered_gap and historical_complete:
             contribution_complete = True
         elif contribution_complete is None:
             contribution_complete = historical_complete
@@ -544,7 +1096,11 @@ def _settle_authenticated(
             contribution_complete=bool(contribution_complete) and not incomplete,
             incomplete=bool(incomplete),
         )
-        settlement_status = "settled"
+        settlement_status = (
+            "conflict"
+            if writes and "conflicting_cursor_usage_evidence" in diagnostics
+            else "settled"
+        )
     payload = UsageFactPayloadV1(
         logical_attempt_id=str(logical["attempt_id"]),
         run_id=str(logical["run_id"]),
@@ -560,6 +1116,36 @@ def _settle_authenticated(
     )
     paths = tuple(item.source_relative_path for item in writes)
     digests = tuple(item.source_digest for item in writes)
+    if frozen:
+        pending = store.get_usage_attempt_fact(conn, source_attempt_id)
+        if pending is None:
+            raise usage_statistics_corrupt()
+        original = _validated_fact_payload(pending)
+        # A later abort may fence an already stopped uncertain worker. The
+        # receipt, ledger binding and boundary all describe the original stop.
+        fence = pending["completion_fence_id"]
+        binding_kind, binding_sha = _ledger_binding(
+            source_attempt_id, original.terminal_status, fence
+        )
+        if (
+            original.run_id != payload.run_id
+            or original.logical_attempt_id != source_attempt_id
+            or pending["source_dispatch_id"] != logical["dispatch_id"]
+            or pending["binding_kind"] != binding_kind
+            or pending["binding_sha256"] != binding_sha
+            or (
+                (original.terminal_status, fence) != (payload.terminal_status, _fence(logical))
+                and not (
+                    original.terminal_status == "uncertain"
+                    and fence is None
+                    and payload.terminal_status == "cancelled"
+                )
+            )
+        ):
+            raise usage_statistics_corrupt()
+        payload = payload.model_copy(update={"terminal_status": original.terminal_status})
+        paths = tuple(json.loads(pending["source_paths"]))
+        digests = tuple(json.loads(pending["source_digests"]))
     merge_usage_snapshot(
         store,
         conn,
@@ -584,6 +1170,7 @@ def _settle_authenticated(
             invocation=invocation,
             outcome=outcome or {},
             observations=tuple(observations),
+            frozen=frozen,
         )
     return True
 
@@ -633,6 +1220,7 @@ def _retain_statistics_write_obligation(
     *,
     publisher_attempt_id: str,
     now: datetime,
+    receipt: tuple[str, str, str] | None = None,
 ) -> bool:
     logical_attempt_id = _logical_attempt_for_publisher(store, conn, publisher_attempt_id)
     if logical_attempt_id is None:
@@ -663,6 +1251,7 @@ def _retain_statistics_write_obligation(
             diagnostic=_WRITE_FAILED_DIAGNOSTIC,
             import_origin=origin,
             configured_model=None,
+            receipt=receipt,
         )
     payload = UsageFactPayloadV1.model_validate_json(str(existing["fact_payload"]))
     payload = payload.model_copy(
@@ -786,6 +1375,7 @@ def _write_classified_without_counters(
     import_origin: UsageImportOrigin,
     configured_model: str | None,
     extra_diagnostics: tuple[str, ...] = (),
+    receipt: tuple[str, str, str] | None = None,
 ) -> bool:
     if str(attempt["status"]) not in _TERMINAL_STATUSES:
         return False
@@ -812,8 +1402,9 @@ def _write_classified_without_counters(
         conn,
         fact=_FactWrite(
             payload=payload,
-            source_paths=(),
-            source_digests=(),
+            stopped_receipt=receipt[2] if receipt else None,
+            source_paths=(receipt[0],) if receipt else (),
+            source_digests=(receipt[1],) if receipt else (),
             publisher_attempt_id=publisher_attempt_id,
             source_dispatch_id=str(attempt["dispatch_id"]),
             completion_fence_id=_fence(attempt),
@@ -874,6 +1465,64 @@ def _merge_observation(
     return "enriched"
 
 
+def _retain_conflict(
+    store: SqliteSchedulerStore,
+    conn: sqlite3.Connection,
+    existing: sqlite3.Row,
+    now_text: str,
+    diagnostic: str = "conflicting_cursor_usage_evidence",
+) -> UsageWriteResult:
+    return _retain_diagnostic(store, conn, existing, now_text, diagnostic, conflict=True)
+
+
+def _retain_diagnostic(
+    store: SqliteSchedulerStore,
+    conn: sqlite3.Connection,
+    existing: sqlite3.Row,
+    now_text: str,
+    diagnostic: str,
+    *,
+    conflict: bool = False,
+) -> UsageWriteResult:
+    prior = _validated_fact_payload(existing)
+    if prior.settlement_status == "conflict":
+        return "conflict"
+    if conflict or diagnostic not in prior.diagnostic_codes:
+        payload = prior.model_copy(
+            update={
+                "settlement_status": "conflict" if conflict else prior.settlement_status,
+                "diagnostic_codes": safe_diagnostic_codes([*prior.diagnostic_codes, diagnostic]),
+            }
+        )
+        store.update_usage_attempt_fact(
+            conn,
+            logical_attempt_id=prior.logical_attempt_id,
+            values={
+                **{
+                    name: existing[name]
+                    for name in (
+                        "publisher_attempt_id",
+                        "import_origin",
+                        "provenance_json",
+                        "configured_model",
+                        "coverage",
+                        "source_paths",
+                        "source_digests",
+                        "verified_at",
+                    )
+                },
+                "settlement_status": "conflict" if conflict else prior.settlement_status,
+                "diagnostic_codes": canonical_json(list(payload.diagnostic_codes)),
+                "fact_payload": canonical_json(payload.model_dump(mode="json")),
+                "payload_sha256": canonical_sha256(payload.model_dump(mode="json")),
+                "acknowledgement": "pending",
+                "updated_at": now_text,
+            },
+        )
+        return "conflict" if conflict else "enriched"
+    return "replayed"
+
+
 def _merge_fact(
     store: SqliteSchedulerStore,
     conn: sqlite3.Connection,
@@ -921,37 +1570,19 @@ def _merge_fact(
             },
         )
         return "inserted"
-    previous = _validated_fact_payload(existing)
+    _validated_fact_payload(existing)
     if str(existing["payload_sha256"]) == digest and str(existing["fact_payload"]) == text:
         return "replayed"
     if not _fact_enrichment_allowed(existing, payload):
-        codes = safe_diagnostic_codes([*previous.diagnostic_codes, "usage_payload_conflict"])
-        conflict_payload = previous.model_copy(
-            update={"diagnostic_codes": codes, "settlement_status": "conflict"}
-        )
-        store.update_usage_attempt_fact(
-            conn,
-            logical_attempt_id=payload.logical_attempt_id,
-            values={
-                "configured_model": existing["configured_model"],
-                "coverage": conflict_payload.coverage,
-                "settlement_status": "conflict",
-                "diagnostic_codes": canonical_json(list(codes)),
-                "fact_payload": canonical_json(conflict_payload.model_dump(mode="json")),
-                "payload_sha256": canonical_sha256(conflict_payload.model_dump(mode="json")),
-                "source_paths": str(existing["source_paths"]),
-                "source_digests": str(existing["source_digests"]),
-                "acknowledgement": "pending",
-                "verified_at": str(existing["verified_at"]) if existing["verified_at"] else None,
-                "updated_at": now_text,
-            },
-        )
-        return "conflict"
+        return _retain_conflict(store, conn, existing, now_text, "usage_payload_conflict")
     stored_model = existing["configured_model"]
     store.update_usage_attempt_fact(
         conn,
         logical_attempt_id=payload.logical_attempt_id,
         values={
+            "publisher_attempt_id": fact.publisher_attempt_id,
+            "import_origin": payload.import_origin,
+            "provenance_json": _provenance(fact, now_text=now_text),
             "configured_model": payload.configured_model
             if payload.configured_model is not None
             else stored_model,
@@ -1030,6 +1661,16 @@ def _observation_values(observation: _ObservationWrite, *, now_text: str) -> dic
         "binding_sha256": observation.binding_sha256,
         "provenance_json": canonical_json(
             {
+                **(
+                    {
+                        "cursor_cumulative": observation.cumulative,
+                        "cursor_events": {
+                            k: v.model_dump(exclude_none=True) for k, v in observation.parts.items()
+                        },
+                    }
+                    if observation.parts
+                    else {}
+                ),
                 "binding_kind": observation.binding_kind,
                 "binding_sha256": observation.binding_sha256,
                 "import_origin": observation.import_origin,
@@ -1064,6 +1705,7 @@ def _observation_semantic_json(row: sqlite3.Row) -> str:
 def _observation_write(
     observation: UsageObservationV1,
     *,
+    parts: CursorEvidence | None = None,
     publisher_attempt_id: str,
     import_origin: UsageImportOrigin,
     completion_fence_id: str | None,
@@ -1071,6 +1713,8 @@ def _observation_write(
     binding_sha256: str,
 ) -> _ObservationWrite:
     return _ObservationWrite(
+        parts=parts.events if parts else None,
+        cumulative=bool(parts and parts.cumulative),
         counters=UsageObservationCountersV1(
             observation_id=observation.observation_id,
             availability=observation.availability,
@@ -1101,6 +1745,7 @@ def _observation_write(
 def _provenance(fact: _FactWrite, *, now_text: str) -> str:
     return canonical_json(
         {
+            **({"stopped_receipt": fact.stopped_receipt} if fact.stopped_receipt else {}),
             "binding_kind": fact.binding_kind,
             "binding_sha256": fact.binding_sha256,
             "completion_fence_id": fact.completion_fence_id,
@@ -1152,10 +1797,15 @@ def _binding(attempt: sqlite3.Row) -> tuple[UsageBindingKind, str]:
     envelope = attempt["completion_envelope_sha256"]
     if isinstance(envelope, str) and len(envelope) == 64:
         return "completion_envelope", envelope
+    return _ledger_binding(attempt["attempt_id"], attempt["status"], _fence(attempt))
+
+
+def _ledger_binding(
+    attempt_id: str, status: str, fence: str | None
+) -> tuple[UsageBindingKind, str]:
     import hashlib
 
-    fence = attempt["completion_fence_id"]
-    raw = f"ledger\0{attempt['attempt_id']}\0{attempt['status']}\0{fence or ''}".encode()
+    raw = f"ledger\0{attempt_id}\0{status}\0{fence or ''}".encode()
     return "ledger_attempt", hashlib.sha256(raw).hexdigest()
 
 

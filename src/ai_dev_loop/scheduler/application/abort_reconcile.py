@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 from ai_dev_loop.scheduler.application.attempt_backend import (
     AgentProcessBackend,
@@ -177,10 +177,11 @@ def finalize_resolved_abort_attempt(
     attempt_id: str,
     now: datetime,
     event_id_factory: Callable[[], str],
+    stopped_at: datetime | None = None,
     stale_rejection_kind: str | None = None,
     stale_safe_summary: str | None = None,
 ) -> None:
-    store.mark_attempt_ingested(conn, attempt_id=attempt_id, now=now)
+    store.mark_attempt_ingested(conn, attempt_id=attempt_id, now=now, stopped_at=stopped_at)
     if stale_rejection_kind is not None and stale_safe_summary is not None:
         append_attempt_result_stale_event(
             store,
@@ -241,6 +242,7 @@ def reconcile_run_abort_attempts(
             termination_pending = True
             continue
 
+        stopped_at = datetime.now(UTC) if observation.owned else None
         with store.begin_immediate() as conn:
             if before_finalize is not None and not before_finalize(conn, row):
                 termination_pending = True
@@ -276,6 +278,7 @@ def reconcile_run_abort_attempts(
                 attempt_id=attempt_id,
                 now=now,
                 event_id_factory=event_id_factory,
+                stopped_at=stopped_at,
                 stale_rejection_kind=(stale_rejection_kind if emit_stale_events else None),
                 stale_safe_summary=(stale_safe_summary if emit_stale_events else None),
             )

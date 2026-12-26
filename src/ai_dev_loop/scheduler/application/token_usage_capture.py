@@ -5,15 +5,21 @@ from __future__ import annotations
 import hashlib
 import json
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
+from ai_dev_loop.scheduler.application.codex_rollout import capture
 from ai_dev_loop.scheduler.domain.codex_usage import session_key
 from ai_dev_loop.scheduler.domain.token_usage import (
+    CursorEventBatch,
     NormalizedUsage,
     ProviderNativeUsage,
     UsageObservationV1,
+    cursor_event_union,
+    cursor_extends,
+    cursor_reasoning_fits,
     normalize_codex_usage,
     normalize_cursor_usage,
     usage_observation_id,
@@ -37,6 +43,7 @@ class UsageCaptureResult:
     contribution_complete: bool = False
     codex_scope: str | None = None
     session_key: str | None = None
+    rollout: dict[str, object] = field(default_factory=dict)
 
     def outcome_fields(self) -> dict[str, object]:
         return {
@@ -45,6 +52,7 @@ class UsageCaptureResult:
                 if self.codex_scope is not None
                 else {}
             ),
+            **self.rollout,
             "usage_observations": list(self.bindings),
             "usage_diagnostics": list(self.diagnostics),
             "usage_capture": {
@@ -104,6 +112,16 @@ def _publish_observation(
 ) -> tuple[dict[str, str] | None, str | None]:
     store = ProtectedArtifactStore(_artifact_root_from_run_root(run_root))
     rel = usage_observation_rel(observation.observation_id)
+    # Each SDK worker attests its own capture. Never authenticate a replay by
+    # hashing an unrelated file already occupying the logical observation path.
+    if (
+        observation.provider == "cursor"
+        and observation.publisher_attempt_id != observation.scheduler_attempt_id
+        and observation.publisher_attempt_id in observation.source_artifact_path.split("/")
+        and (run_root / rel).exists()
+    ):
+        revision = hashlib.sha256(observation.model_dump_json().encode()).hexdigest()
+        rel = f"usage/revisions/{revision[:2]}/{revision}.json"
     payload = observation.model_dump_json(exclude_none=False).encode()
     try:
         stored = store.publish_or_verify_bytes(
@@ -114,17 +132,18 @@ def _publish_observation(
         )
         return {"path": stored.relative_path, "sha256": stored.sha256}, None
     except ProtectedArtifactError:
-        # A replay can carry the same native counters through a different capture
-        # artifact. Preserve the first immutable evidence while deduplicating the
-        # semantic observation. A real disagreement is diagnosed and never added.
-        path = run_root / rel
-        try:
-            existing = UsageObservationV1.model_validate_json(path.read_bytes())
-            if _observations_are_replay_compatible(existing, observation):
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                return {"path": rel, "sha256": digest}, None
-        except Exception:
-            pass
+        # An exact replay of the original source must match independently
+        # reconstructed bytes, including its publisher and source digest.
+        if observation.provider == "cursor" and rel == usage_observation_rel(
+            observation.observation_id
+        ):
+            original = observation.model_copy(
+                update={"publisher_attempt_id": observation.scheduler_attempt_id}
+            )
+            expected = hashlib.sha256(original.model_dump_json().encode()).hexdigest()
+            with suppress(ProtectedArtifactError, OSError):
+                store.read_verified_bytes(observation.run_id, rel, expected_sha256=expected)
+                return {"path": rel, "sha256": expected}, None
         code = _publish_diagnostic(
             store=store,
             run_id=observation.run_id,
@@ -133,45 +152,6 @@ def _publish_observation(
             code="conflicting_usage_observation",
         )
         return None, code
-
-
-def _observations_are_replay_compatible(
-    existing: UsageObservationV1,
-    candidate: UsageObservationV1,
-) -> bool:
-    if existing.semantic_fingerprint() == candidate.semantic_fingerprint():
-        return True
-    if existing.provider != "cursor" or candidate.provider != "cursor":
-        return False
-    identity_fields = (
-        "observation_id",
-        "run_id",
-        "role",
-        "stage",
-        "scheduler_attempt_id",
-        "source_dispatch_id",
-        "native_key",
-    )
-    if any(getattr(existing, name) != getattr(candidate, name) for name in identity_fields):
-        return False
-    native_fields = (
-        "input_tokens",
-        "output_tokens",
-        "cache_read_tokens",
-        "cache_write_tokens",
-        "total_tokens",
-    )
-    if any(
-        getattr(existing.native, name) != getattr(candidate.native, name) for name in native_fields
-    ):
-        return False
-    existing_reasoning = existing.native.reasoning_tokens
-    candidate_reasoning = candidate.native.reasoning_tokens
-    return (
-        existing_reasoning is None
-        or candidate_reasoning is None
-        or existing_reasoning == candidate_reasoning
-    )
 
 
 def capture_cursor_usage_safely(
@@ -205,28 +185,6 @@ def capture_cursor_usage_safely(
     )
 
 
-def _sum_cursor_usage(
-    events: tuple[tuple[CursorUsageEvent, ProviderNativeUsage, NormalizedUsage], ...],
-) -> tuple[ProviderNativeUsage, NormalizedUsage]:
-    required = (
-        "input_tokens",
-        "output_tokens",
-        "cache_read_tokens",
-        "cache_write_tokens",
-        "total_tokens",
-    )
-    raw: dict[str, int | None] = {
-        name: sum(int(getattr(native, name)) for _, native, _ in events) for name in required
-    }
-    reasoning = [native.reasoning_tokens for _, native, _ in events]
-    raw["reasoning_tokens"] = (
-        sum(value for value in reasoning if value is not None)
-        if all(value is not None for value in reasoning)
-        else None
-    )
-    return normalize_cursor_usage(raw)
-
-
 def _reconcile_cursor_usage(
     aggregate: tuple[ProviderNativeUsage, NormalizedUsage],
     cumulative: tuple[ProviderNativeUsage, NormalizedUsage],
@@ -239,6 +197,8 @@ def _reconcile_cursor_usage(
         "total_tokens",
     )
     if any(getattr(aggregate[0], name) != getattr(cumulative[0], name) for name in required):
+        if cursor_extends(aggregate[0], cumulative[0]):
+            return cumulative, True
         return aggregate, False
     aggregate_reasoning = aggregate[0].reasoning_tokens
     cumulative_reasoning = cumulative[0].reasoning_tokens
@@ -321,6 +281,29 @@ def _publish_cursor_observation(
     )
 
 
+def validated_cursor_totals(
+    cumulative_usages: tuple[object, ...],
+) -> tuple[list[tuple[ProviderNativeUsage, NormalizedUsage]], bool]:
+    """Use identical validation for capture and authenticated metadata replay."""
+    invalid_evidence = False
+    cumulative: list[tuple[ProviderNativeUsage, NormalizedUsage]] = []
+    for usage in cumulative_usages:
+        try:
+            cumulative_candidate = normalize_cursor_usage(usage)
+        except ValueError:
+            invalid_evidence = True
+            continue
+        if cumulative and cumulative[0][0].total_tokens == cumulative_candidate[0].total_tokens:
+            merged, compatible = _reconcile_cursor_usage(cumulative[0], cumulative_candidate)
+            if compatible:
+                cumulative[0] = merged
+                continue
+        if cumulative_candidate not in cumulative:
+            cumulative.append(cumulative_candidate)
+
+    return cumulative, invalid_evidence
+
+
 def capture_cursor_usage_evidence_safely(
     *,
     run_root: Path,
@@ -342,38 +325,22 @@ def capture_cursor_usage_evidence_safely(
     store = ProtectedArtifactStore(_artifact_root_from_run_root(run_root))
     diagnostics: list[str] = []
     invalid_evidence = False
-    events_by_offset: dict[str, tuple[CursorUsageEvent, ProviderNativeUsage, NormalizedUsage]] = {}
-    conflicting_event = False
+    batch = CursorEventBatch()
+    ordinals: dict[str, int] = {}
     for event in stream_usages:
         if not event.offset or len(event.offset) > 512 or event.ordinal < 1:
             invalid_evidence = True
             continue
-        try:
-            native, normalized = normalize_cursor_usage(event.usage)
-        except Exception:
-            invalid_evidence = True
-            continue
-        candidate = (event, native, normalized)
-        existing = events_by_offset.get(event.offset)
-        if existing is None:
-            events_by_offset[event.offset] = candidate
-        elif (existing[1], existing[2]) != (native, normalized):
-            conflicting_event = True
+        batch.add(event.offset, event.usage)
+        ordinals.setdefault(event.offset, event.ordinal)
 
-    cumulative: list[tuple[ProviderNativeUsage, NormalizedUsage]] = []
-    for usage in cumulative_usages:
-        try:
-            cumulative_candidate = normalize_cursor_usage(usage)
-        except Exception:
-            invalid_evidence = True
-            continue
-        if cumulative_candidate not in cumulative:
-            cumulative.append(cumulative_candidate)
-
-    events = tuple(
-        sorted(events_by_offset.values(), key=lambda item: (item[0].ordinal, item[0].offset))
-    )
-    if conflicting_event or len(cumulative) > 1:
+    parts = batch.parts
+    invalid_evidence |= batch.invalid
+    cumulative, invalid_cumulative = validated_cursor_totals(cumulative_usages)
+    invalid_evidence |= invalid_cumulative
+    events = tuple(sorted(parts, key=lambda key: (ordinals[key], key)))
+    conflicting_totals = len(cumulative) > 1
+    if (batch.conflict or conflicting_totals) and not events:
         code = _publish_diagnostic(
             store=store,
             run_id=run_id,
@@ -387,15 +354,24 @@ def capture_cursor_usage_evidence_safely(
             contribution_complete=False,
         )
 
-    cumulative_usage = cumulative[0] if cumulative else None
-    aggregate = _sum_cursor_usage(events) if events else None
+    cumulative_usage = cumulative[0] if len(cumulative) == 1 and not batch.conflict else None
+    aggregate = cursor_event_union({}, parts)[1:] if events else None
     reconciled_usage: tuple[ProviderNativeUsage, NormalizedUsage] | None
     if aggregate is not None and cumulative_usage is not None:
-        reconciled_usage, cumulative_matches = _reconcile_cursor_usage(aggregate, cumulative_usage)
+        if cursor_reasoning_fits(parts, cumulative_usage[0]):
+            reconciled_usage, cumulative_matches = _reconcile_cursor_usage(
+                aggregate, cumulative_usage
+            )
+        else:
+            reconciled_usage, cumulative_matches = aggregate, False
     else:
         reconciled_usage = aggregate if aggregate is not None else cumulative_usage
         cumulative_matches = False
-    if aggregate is not None and cumulative_usage is not None and not cumulative_matches:
+    if (
+        batch.conflict
+        or conflicting_totals
+        or (aggregate is not None and cumulative_usage is not None and not cumulative_matches)
+    ):
         diagnostics.append(
             _publish_diagnostic(
                 store=store,
@@ -405,7 +381,7 @@ def capture_cursor_usage_evidence_safely(
                 code="conflicting_cursor_usage_evidence",
             )
         )
-    if events and capture_complete and cumulative_usage is None:
+    if events and capture_complete and not cumulative:
         diagnostics.append(
             _publish_diagnostic(
                 store=store,
@@ -427,10 +403,7 @@ def capture_cursor_usage_evidence_safely(
                 else "invalid_cursor_usage"
             ),
         )
-        return UsageCaptureResult(
-            diagnostics=(code,),
-            contribution_complete=False,
-        )
+        diagnostics.append(code)
     if invalid_evidence:
         diagnostics.append(
             _publish_diagnostic(
@@ -441,12 +414,13 @@ def capture_cursor_usage_evidence_safely(
                 code="invalid_cursor_usage_evidence",
             )
         )
+    if reconciled_usage is None:
+        return UsageCaptureResult(diagnostics=tuple(diagnostics), contribution_complete=False)
     contribution_complete = (
         capture_complete
         and not invalid_evidence
         and ((bool(events) and cumulative_matches) or (not events and cumulative_usage is not None))
     )
-    assert reconciled_usage is not None
     return _publish_cursor_observation(
         run_root=run_root,
         run_id=run_id,
@@ -459,7 +433,7 @@ def capture_cursor_usage_evidence_safely(
         source_artifact_path=source_artifact_path,
         source_artifact_sha256=source_artifact_sha256,
         usage=reconciled_usage,
-        source_event_offsets=tuple(event.offset for event, _, _ in events),
+        source_event_offsets=events,
         contribution_count=len(events) if events else 1,
         contribution_complete=contribution_complete,
         diagnostics=diagnostics,
@@ -479,6 +453,9 @@ def capture_codex_usage_safely(
     source_artifact_sha256: str,
     capture_complete: bool,
     session_id: str | None = None,
+    invocation: dict[str, object] | None = None,
+    start: datetime | None = None,
+    stop: datetime | None = None,
 ) -> UsageCaptureResult:
     bindings: list[dict[str, str]] = []
     diagnostics: list[str] = []
@@ -494,6 +471,8 @@ def capture_codex_usage_safely(
             code="codex_usage_source_unavailable",
         )
         return UsageCaptureResult(diagnostics=(code,), contribution_complete=False)
+    turns: set[str] = set()
+    started = 0
     scopes: set[str] = set()
     identity_ok = bool(session_id)
     completed_ordinal = 0
@@ -507,6 +486,13 @@ def capture_codex_usage_safely(
             continue
         if event.get("type") == "thread.started" or "thread_id" in event:
             identity_ok &= event.get("thread_id") == session_id
+        if event.get("type") == "turn.started":
+            started += 1
+        if (
+            event.get("type") in ("turn.started", "turn.completed", "turn.failed")
+            and "turn_id" in event
+        ):
+            turns.add(str(event["turn_id"]))
         if event.get("type") != "turn.completed":
             continue
         # Current exec JSONL reports a session snapshot. Independent turn
@@ -588,6 +574,18 @@ def capture_codex_usage_safely(
     return UsageCaptureResult(
         bindings=tuple(bindings),
         diagnostics=tuple(diagnostics),
+        rollout=capture(
+            invocation,
+            session_id,
+            start=start,
+            stop=stop,
+            turn=next(iter(turns), None) if len(turns) == 1 else None,
+            ambiguous_turn=started > 1 or len(turns) > 1,
+            has_stdout=bool(valid),
+            stdout_endpoint=valid[-1][1] if valid else None,
+        )
+        if invocation and identity_ok and scopes <= {"session"}
+        else {},
         codex_scope=next(iter(scopes)) if len(scopes) == 1 else "unverified",
         session_key=session_key(session_id) if identity_ok and session_id else None,
         completed_contributions=completed_ordinal,

@@ -256,6 +256,9 @@ _USAGE_FACT_COLUMNS = (
     "updated_at",
 )
 _USAGE_FACT_MUTABLE_COLUMNS = (
+    "publisher_attempt_id",
+    "import_origin",
+    "provenance_json",
     "configured_model",
     "coverage",
     "settlement_status",
@@ -2001,7 +2004,11 @@ class SqliteSchedulerStore:
         for callback in callbacks:
             try:
                 callback()
-            except Exception:
+            except Exception as exc:
+                from ai_dev_loop.scheduler.application.usage_ingestion import UsageIngestionBarrier
+
+                if isinstance(exc, UsageIngestionBarrier):
+                    raise
                 continue
 
     def schedule_after_commit(self, callback: Callable[[], None]) -> None:
@@ -5038,6 +5045,7 @@ class SqliteSchedulerStore:
         *,
         attempt_id: str,
         now: datetime,
+        stopped_at: datetime | None = None,
     ) -> bool:
         artifacts = self.usage_artifacts
         if (
@@ -5059,6 +5067,7 @@ class SqliteSchedulerStore:
                     conn,
                     attempt_id=attempt_id,
                     now=now,
+                    stopped_at=stopped_at,
                 )
         now_text = encode_utc_instant(now)
         cursor = conn.execute(

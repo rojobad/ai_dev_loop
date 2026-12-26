@@ -6,7 +6,7 @@ import json
 import secrets
 import sqlite3
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import ValidationError as ModelValidationError
@@ -47,6 +47,7 @@ from ai_dev_loop.scheduler.application.codex_evidence import (
     verify_pre_execution_codex_guards,
     verify_pre_execution_implementer_guards,
 )
+from ai_dev_loop.scheduler.application.codex_rollout import anchor
 from ai_dev_loop.scheduler.application.codex_workflow_service import CodexWorkflowService
 from ai_dev_loop.scheduler.application.contracts import (
     AbortProcessAction,
@@ -433,6 +434,7 @@ class AttemptService:
                 "dispatch_id": dispatch_id,
             }
         )
+        anchor(evidence, self.store)
         launch_intent = json.dumps(
             {
                 "attempt_id": attempt_id,
@@ -603,6 +605,7 @@ class AttemptService:
                 "dispatch_id": dispatch_id,
             }
         )
+        anchor(evidence, self.store)
         launch_intent = json.dumps(
             {
                 "attempt_id": attempt_id,
@@ -1759,6 +1762,13 @@ class AttemptService:
             sdk_attempt = cursor_attempt and isinstance(state.context.cursor, CursorSdkBinding)
 
         observation = self.backend.observe(unit_identity=unit_identity, attempt_id=attempt_id)
+        stopped_codex_at = (
+            datetime.now(UTC)
+            if (codex_attempt or codex_implementer_attempt)
+            and observation.owned
+            and unit_observation_stopped(observation)
+            else None
+        )
         if observation.lifecycle_state == UnitLifecycleState.UNAVAILABLE:
             return TickRunReceipt(
                 run_id=run_id,
@@ -1995,6 +2005,7 @@ class AttemptService:
                     claim_id=claim_id,
                     capacity_tick_generation=capacity_tick_generation,
                     safe_summary="attempt unit absent while evidence remains uncertain",
+                    stopped_codex_at=stopped_codex_at,
                 )
             return self._persist_attempt_uncertain(
                 tick_owner_id=tick_owner_id,
@@ -2005,6 +2016,7 @@ class AttemptService:
                 claim_id=claim_id,
                 capacity_tick_generation=capacity_tick_generation,
                 safe_summary="attempt unit disappeared before a verified result",
+                stopped_codex_at=stopped_codex_at,
             )
 
         try:
@@ -2028,6 +2040,7 @@ class AttemptService:
                 claim_id=claim_id,
                 capacity_tick_generation=capacity_tick_generation,
                 safe_summary="result envelope failed validation",
+                stopped_codex_at=stopped_codex_at,
             )
 
         if sdk_attempt:
@@ -2760,6 +2773,7 @@ class AttemptService:
         claim_id: str,
         capacity_tick_generation: int,
         safe_summary: str,
+        stopped_codex_at: datetime | None = None,
     ) -> TickRunReceipt:
         now = self._now_factory()
         with self.store.begin_immediate() as conn:
@@ -2771,19 +2785,38 @@ class AttemptService:
                 now=now,
             ):
                 return TickRunReceipt(run_id=run_id, action="attempt_stale")
-            if not self.store.mark_attempt_uncertain(
+            changed = self.store.mark_attempt_uncertain(
                 conn,
                 attempt_id=attempt_id,
                 claim_id=claim_id,
                 tick_lease_generation=capacity_tick_generation,
                 now=now,
-            ):
+            )
+            if not changed:
                 attempt = self.store.get_attempt_by_id(conn, attempt_id)
-                if attempt is not None and str(attempt["status"]) == ATTEMPT_STATUS_UNCERTAIN:
-                    return TickRunReceipt(
-                        run_id=run_id, action="attempt_uncertain", detail=attempt_id
-                    )
-                return TickRunReceipt(run_id=run_id, action="attempt_uncertain_stale")
+                if (
+                    attempt is None
+                    or attempt["status"] != ATTEMPT_STATUS_UNCERTAIN
+                    or attempt["capacity_claim_id"] != claim_id
+                    or attempt["dispatch_id"] != dispatch_id
+                ):
+                    return TickRunReceipt(run_id=run_id, action="attempt_uncertain_stale")
+            if stopped_codex_at is not None:
+                # Statistical settlement alone. Leave the normal uncertainty hold intact.
+                from ai_dev_loop.scheduler.application.usage_ingestion import (
+                    settle_ingested_attempt_usage,
+                )
+
+                settle_ingested_attempt_usage(
+                    self.store,
+                    self.artifacts,
+                    conn,
+                    attempt_id=attempt_id,
+                    now=now,
+                    stopped_at=stopped_codex_at,
+                )
+            if not changed:
+                return TickRunReceipt(run_id=run_id, action="attempt_uncertain", detail=attempt_id)
             event = AttemptUncertainEvent(
                 run_id=run_id,
                 attempt_id=attempt_id,
@@ -2899,6 +2932,7 @@ class AttemptService:
                 action="attempt_abort_pending",
                 detail=attempt_id,
             )
+        stopped_at = datetime.now(UTC) if observation.owned else None
         now = self._now_factory()
         with self.store.begin_immediate() as conn:
             if not tick_lease_is_active(
@@ -2945,6 +2979,7 @@ class AttemptService:
                 attempt_id=attempt_id,
                 now=now,
                 event_id_factory=self._event_id_factory,
+                stopped_at=stopped_at,
                 stale_rejection_kind="run_aborted",
                 stale_safe_summary="attempt result arrived after scheduler abort",
             )
@@ -2974,6 +3009,7 @@ class AttemptService:
                 action="attempt_abort_pending",
                 detail=attempt_id,
             )
+        stopped_at = datetime.now(UTC) if observation.owned else None
         now = self._now_factory()
         with self.store.begin_immediate() as conn:
             if not tick_lease_is_active(
@@ -2991,6 +3027,7 @@ class AttemptService:
                 attempt_id=attempt_id,
                 now=now,
                 event_id_factory=self._event_id_factory,
+                stopped_at=stopped_at,
                 stale_rejection_kind="attempt_cancelled",
                 stale_safe_summary="attempt result arrived after cancellation fence",
             )

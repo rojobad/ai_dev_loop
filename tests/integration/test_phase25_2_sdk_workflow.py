@@ -358,6 +358,9 @@ def _install_fake_sdk(root: Path) -> None:
                     self.id = run_id
                     self.agent_id = agent_id
                     self._status = status
+                    raw_usage = os.environ.get("FAKE_CURSOR_SDK_GET_USAGE_JSON")
+                    if raw_usage:
+                        self.usage = SimpleNamespace(**json.loads(raw_usage))
                 @property
                 def status(self):
                     if self._status:
@@ -442,8 +445,12 @@ def _install_fake_sdk(root: Path) -> None:
                         stream_usage_sequence = os.environ.get("FAKE_CURSOR_SDK_STREAM_USAGE_SEQUENCE_JSON", "").strip()
                         stream_usage = os.environ.get("FAKE_CURSOR_SDK_STREAM_USAGE_JSON", "").strip()
                         usages = json.loads(stream_usage_sequence) if stream_usage_sequence else ([json.loads(stream_usage)] if stream_usage else [])
-                    for index, usage in enumerate(usages, start=2):
+                    for index, usage in enumerate(usages, start=int(os.environ.get("FAKE_REPLAY_START","2"))):
                         yield SimpleNamespace(offset=str(index), kind="sdk_message", sdk_message=SimpleNamespace(type="usage", usage=SimpleNamespace(**usage)))
+                    if os.environ.get("FAKE_REPLAY_END") == "deadline":
+                        signal.raise_signal(signal.SIGALRM)
+                    if os.environ.get("FAKE_REPLAY_END") == "error":
+                        raise RuntimeError("synthetic replay transport failure")
                     yield SimpleNamespace(offset=str(len(usages) + 2), kind="sdk_message", sdk_message=SimpleNamespace(type="status", status="FINISHED"))
                 def wait(self):
                     usage_json = os.environ.get("FAKE_CURSOR_SDK_USAGE_JSON", "").strip()

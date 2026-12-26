@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass, field
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_validator
@@ -184,6 +185,8 @@ def _native_usage(raw: object) -> ProviderNativeUsage:
 
 
 def normalize_cursor_usage(raw: object) -> tuple[ProviderNativeUsage, NormalizedUsage]:
+    if isinstance(raw, dict) and raw.get("rejected") is True:
+        raise ValueError("Cursor usage evidence was rejected")
     native = _native_usage(raw)
     required = (
         native.input_tokens,
@@ -242,3 +245,165 @@ def normalize_codex_usage(raw: object) -> tuple[ProviderNativeUsage, NormalizedU
         reasoning_output=reasoning,
         total_tokens=expected,
     )
+
+
+def cursor_extends(
+    previous: ProviderNativeUsage, current: ProviderNativeUsage, *, promote: bool = False
+) -> bool:
+    """A native cumulative result may cover more than a truncated event stream."""
+    if (
+        previous.total_tokens is None
+        or current.total_tokens is None
+        or current.total_tokens < previous.total_tokens
+    ):
+        return False
+    if current.total_tokens == previous.total_tokens:
+        # At equal totals a final result may fill gaps but cannot change evidence.
+        return promote and all(
+            old is None
+            or (name == "reasoning_tokens" and current.reasoning_tokens is None)
+            or getattr(current, name) == old
+            for name, old in previous.model_dump().items()
+        )
+    if previous.reasoning_tokens is not None and current.reasoning_tokens is not None:
+        if previous.output_tokens is None or current.output_tokens is None:
+            return False
+        if (
+            current.reasoning_tokens - previous.reasoning_tokens
+            > current.output_tokens - previous.output_tokens
+        ):
+            return False
+    return all(
+        old is None or getattr(current, name) is None or getattr(current, name) >= old
+        for name, old in previous.model_dump().items()
+    )
+
+
+CursorParts = dict[str, ProviderNativeUsage]
+
+
+@dataclass
+class CursorEvidence:
+    """An authenticated stream can accompany a separate cumulative read."""
+
+    events: CursorParts = field(default_factory=dict)
+    cumulative: bool = False
+    conflict: bool = False
+    invalid: bool = False
+
+
+@dataclass
+class CursorEventBatch:
+    """Validate one publication without letting a bad offset erase independent events."""
+
+    parts: CursorParts = field(default_factory=dict)
+    rejected: set[str] = field(default_factory=set)
+    invalid: bool = False
+    conflict: bool = False
+
+    def add(self, offset: str, raw: object) -> None:
+        try:
+            native, _ = normalize_cursor_usage(raw)
+        except ValueError:
+            self.invalid = True
+            self.conflict |= offset in self.parts or offset in self.rejected
+        else:
+            if offset not in self.rejected:
+                try:
+                    record_cursor_event(self.parts, offset, native)
+                    return
+                except ValueError:
+                    pass
+            self.conflict = True
+        self.parts.pop(offset, None)
+        self.rejected.add(offset)
+
+
+def record_cursor_event(parts: CursorParts, offset: str, counters: ProviderNativeUsage) -> None:
+    """A repeated offset can supply omitted reasoning but cannot change a measurement."""
+    original = parts.get(offset)
+    if original is not None:
+        if original.total_tokens != counters.total_tokens or not cursor_extends(
+            original, counters, promote=True
+        ):
+            raise ValueError("conflicting Cursor event counters")
+        if counters.reasoning_tokens is None:
+            return
+    parts[offset] = counters
+
+
+def cursor_reasoning_fits(events: CursorParts, total: ProviderNativeUsage) -> bool:
+    """Known reasoning and known non-reasoning output both constrain a total."""
+    if total.reasoning_tokens is None:
+        return True
+    known = other = 0
+    for event in events.values():
+        if event.reasoning_tokens is not None:
+            known += event.reasoning_tokens
+            other += (event.output_tokens or 0) - event.reasoning_tokens
+    return known <= total.reasoning_tokens <= (total.output_tokens or 0) - other
+
+
+def cursor_event_union(
+    previous: CursorParts, incoming: CursorParts
+) -> tuple[CursorParts, ProviderNativeUsage, NormalizedUsage]:
+    """Merge only identified events, never two cumulative run totals."""
+    parts = previous.copy()
+    for offset, counters in incoming.items():
+        record_cursor_event(parts, offset, counters)
+    if not parts:
+        raise ValueError("missing Cursor events")
+    totals: dict[str, int | None] = {}
+    for name in (
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "total_tokens",
+        "reasoning_tokens",
+    ):
+        values = [getattr(item, name) for item in parts.values()]
+        totals[name] = None if None in values else sum(values)
+    native, normalized = normalize_cursor_usage(totals)
+    return parts, native, normalized
+
+
+class CursorReasoningConflict(ValueError):
+    """The events prove the total but contradict the reported reasoning."""
+
+    def __init__(
+        self, events: CursorParts, native: ProviderNativeUsage, normalized: NormalizedUsage
+    ):
+        super().__init__("conflicting Cursor event reasoning")
+        self.events = events
+        self.native = native
+        self.normalized = normalized
+
+
+def confirm_cursor_usage(
+    previous: ProviderNativeUsage,
+    current: ProviderNativeUsage,
+    prior_events: CursorParts,
+    events: CursorParts,
+) -> tuple[CursorParts, ProviderNativeUsage, NormalizedUsage]:
+    """Check the cumulative result against both the prior total and all distinct events."""
+    union: CursorParts = {}
+    checks = [previous]
+    if prior_events or events:
+        union, aggregate, event_totals = cursor_event_union(prior_events, events)
+        if not cursor_reasoning_fits(union, current):
+            if (
+                union.keys() > prior_events.keys()
+                and aggregate.model_copy(update={"reasoning_tokens": current.reasoning_tokens})
+                == current
+            ):
+                raise CursorReasoningConflict(union, aggregate, event_totals)
+            raise ValueError("conflicting Cursor event reasoning")
+        checks.append(aggregate)
+    for prefix in checks:
+        if not cursor_extends(prefix, current, promote=True):
+            raise ValueError("conflicting Cursor cumulative counters")
+        if current.total_tokens == prefix.total_tokens and current.reasoning_tokens is None:
+            current = current.model_copy(update={"reasoning_tokens": prefix.reasoning_tokens})
+    native, normalized = normalize_cursor_usage(current.model_dump())
+    return union, native, normalized

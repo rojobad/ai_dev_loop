@@ -485,7 +485,8 @@ def _load_journal_records(
         value = json.loads(line)
         if not isinstance(value, dict):
             raise ValueError("Cursor SDK journal record is invalid")
-        records.append(value)
+        if value.get("kind") != "usage_checkpoint":
+            records.append(value)
     versions = {item.get("schema_version") for item in records}
     if versions == {JOURNAL_SCHEMA_VERSION}:
         return records, JOURNAL_SCHEMA_VERSION
@@ -567,7 +568,9 @@ def seal_interrupted_sdk_send_journal(path: Path) -> bool:
     values = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     if not values or any(not isinstance(item, dict) for item in values):
         return False
-    records = [item for item in values if isinstance(item, dict)]
+    records = [
+        item for item in values if isinstance(item, dict) and item.get("kind") != "usage_checkpoint"
+    ]
     kinds = tuple(str(item.get("kind", "")) for item in records)
     versions = {item.get("schema_version") for item in records}
     if versions == {JOURNAL_SCHEMA_VERSION_V2}:
@@ -613,3 +616,33 @@ def seal_interrupted_sdk_send_journal(path: Path) -> bool:
         schema_version=schema_version,
     )
     return True
+
+
+def checkpoint_usage(
+    path: Path, *, offset: str, usage: object, native_run_id: str, attempt_id: str, dispatch_id: str
+) -> None:
+    """Atomic append to the private journal, separate from the dispatch sequence.
+
+    A killed writer must leave the operational prefix intact. Only validated
+    counters and hashes of technical keys cross this optional boundary.
+    """
+    from ai_dev_loop.scheduler.domain.cursor_usage import SdkUsageCheckpoint
+    from ai_dev_loop.scheduler.domain.token_usage import normalize_cursor_usage
+    from ai_dev_loop.scheduler.domain.usage_facts import canonical_sha256
+    from ai_dev_loop.state import atomic_write_bytes
+
+    if not offset or len(offset) > 512 or path.is_symlink() or path.stat().st_size > 512 * 1024:
+        return
+    try:
+        counters, _ = normalize_cursor_usage(usage)
+    except ValueError:
+        # Preserve negative evidence about a duplicate without keeping its payload.
+        counters = None
+    item = SdkUsageCheckpoint(
+        offset_key=canonical_sha256(offset),
+        native=counters,
+        binding=canonical_sha256([attempt_id, dispatch_id, native_run_id]),
+    )
+    prefix = path.read_bytes()
+    if prefix.endswith(b"\n"):
+        atomic_write_bytes(path, prefix + item.model_dump_json().encode() + b"\n", sensitive=True)

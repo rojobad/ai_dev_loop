@@ -411,12 +411,100 @@ sucesor, su directo muestra 50 y el linaje 210. El filtro nunca cambia el
 límite de partida. Sin un límite anterior verificable, `codex_boundary_gap`
 deja ese tramo fuera del total. Un cero medido sí cuenta.
 
-Codex emite los contadores en `stdout`. Si solo se trunca `stderr`, el
+Codex puede emitir los contadores en `stdout`. Si solo se trunca `stderr`, el
 scheduler conserva los incrementos verificados aunque bloquee al implementador
 por salida incompleta. Si se trunca `stdout`, el prefijo medido puede aportar
 tokens, pero no sirve de base para calcular el incremento siguiente. En el
-ejemplo anterior, truncar `stdout` después de recibir 160 deja el tercer
-incremento sin determinar y el total conocido en 160.
+ejemplo anterior, si solo hay evidencia de `stdout`, truncarla después de
+recibir 160 deja el tercer incremento sin determinar y el total conocido en 160.
+
+Un fallo, una cancelación o un timeout también pueden aportar tokens. Si el
+rollout privado de la sesión autenticada de Codex permite delimitar la tarea,
+el scheduler mide su incremento. Con un éxito a 100, un fallo hasta 140 y un
+reintento a 210, los aportes respectivos son 100, 40 y 70. Un desacuerdo
+entre ambos acumulados produce `codex_rollout_conflict` y excluye esa cifra.
+Si una tarea intermedia carece de contadores o el último incremento contradice
+el acumulado, `codex_rollout_attribution_gap` impide atribuir a la tarea nueva
+el salto de toda la sesión. Se conservan los tramos medidos por separado.
+Si entre el último límite a 100 y la reanudación otra tarea llegó a 130,
+un stdout de sesión a 140 sin contador local de la tarea reanudada deja
+el aporte desconocido, incluso si el rollout permanece sin cambios o el
+último registro llega truncado. Se conserva esa exclusión si el archivo
+ya estaba dañado al lanzar el intento o si un evento posterior carece
+de datos obligatorios. Si la tarea cierra sin medición y el contador
+avanza fuera de ella antes de terminar el worker, `codex_rollout_global_gap`
+deja el aporte desconocido incluso en la primera tarea. Una notificación
+que repite el acumulado sin cambios permite usar el stdout verificado.
+En una sesión nueva, las notificaciones de cuota a cero anteriores a la
+primera tarea conservan el origen autenticado y no descartan el consumo
+verificado de esa tarea. Un aumento global previo sigue excluyendo el
+consumo ajeno.
+Si el contador global pasa de 100 a 130
+y la tarea demuestra un incremento de 10 hasta 140, aporta 10 parciales.
+Si el último registro está truncado, su JSON es inválido o los inicios de
+turno son ambiguos, ese aporte queda desconocido y se excluye el salto de
+40 de la sesión. Si tras el aumento global se verifica el cierre del turno
+a 140 pero falta la prueba de su incremento, el fallo queda sin cifra.
+Un reintento que llega a 210 desde ese cierre aporta 70.
+Desde la primera tarea, si el turno explícito
+y su cierre están verificados y no hay actividad ajena, el stdout completo
+puede servir de base para medir el siguiente incremento.
+Para caché y razonamiento se combinan lecturas
+compatibles del mismo extremo, incluido un cero explícito.
+Si el fallo a 140 carece de cierre y el nuevo turno identificado solo
+demuestra el paso de 150 a 210, el reintento aporta 60 con cobertura
+`partial`. El tramo de 140 a 150 queda sin atribuir.
+Si el fallo carece de mediciones y el reintento solo acredita el cierre a
+210, ambos consumos quedan desconocidos. Un cierre posterior a 240
+permite atribuir 30 al siguiente intento.
+
+Para Cursor SDK, si solo se verifican eventos distintos por 12 tokens, el
+informe muestra 12 con cobertura `partial`. Un resultado final autenticado de
+20 para el mismo envío lleva el total a 20. La conciliación puede completar
+la cobertura. Cada offset verificado cuenta una vez. Si se repite con otros
+contadores incompatibles o si el total final es inferior a la suma de
+eventos distintos, el informe conserva la cifra anterior y señala el conflicto.
+Dentro de una publicación, un duplicado contradictorio o incompleto excluye
+ese offset. Los demás eventos verificados siguen aportando uso parcial.
+Cuando ambas mediciones incluyen razonamiento, su incremento tampoco puede
+superar el aumento de los tokens de salida. Si un evento omite esa categoría,
+los demás siguen acotando el total posible. Por ejemplo, si un evento acredita
+2 tokens de razonamiento entre 3 de salida y otro solo añade entrada, un
+acumulado con 1 de razonamiento deja el uso de los eventos como `partial`
+con el diagnóstico `conflicting_cursor_usage_evidence`.
+Si el acumulado es inválido, `invalid_cursor_usage_evidence` acompaña a
+los eventos válidos. Repetir el mismo evento de 12 conserva esos 12
+parciales y el diagnóstico. También se conserva el diagnóstico si la
+conciliación solo aporta un acumulado inválido y ningún evento nuevo.
+Si más tarde llega el primer total válido, el informe conserva el
+diagnóstico junto a esa cifra. Si una conciliación recuperada acredita
+20 tokens y su único evento es inválido, el informe muestra 20 parciales
+con el diagnóstico. La ausencia de eventos por sí sola no lo genera.
+Si `get_run()` acredita 20 y `wait()` entrega un total con una categoría
+no numérica, la captura rechaza ese segundo total. Los metadatos
+protegidos conservan el rechazo de cada fuente aunque los contadores
+sanitizados coincidan, incluso cuando un cero entero, un booleano y un
+flotante se igualan en Python. La reconstrucción no reinterpreta el
+candidato rechazado como otra cifra válida. El informe mantiene 20
+parciales con `invalid_cursor_usage_evidence`. Un razonamiento omitido o
+un cero explícito siguen siendo válidos. Un evento de stream con una
+categoría no numérica conserva un rechazo privado antes de omitir el
+valor original, y no aporta su total. Un campo `rejected` del
+proveedor no sustituye ni fabrica esa marca.
+Un checkpoint de 12 y otro evento distinto de
+8 aportan 20 parciales. Un acumulado válido pero incompatible conserva el
+conflicto aunque se publique otra lectura después. Si los acumulados se
+contradicen y ningún evento aporta una cifra verificable, la cobertura
+queda en `unknown` con el diagnóstico de conflicto. Lo mismo ocurre si
+el único offset del journal tiene cifras contradictorias al abortar. Si el worker se detiene
+tras guardar el registro de conciliación, la recuperación conserva los
+diagnósticos acreditados por la evidencia protegida.
+A igual total y con categorías compatibles, el informe conserva los tokens
+de razonamiento verificados aunque la confirmación omita esa categoría.
+Un envío sin cifra queda `unknown`. Un preflight, un bloqueo de preparación
+o una conciliación que acredita que no hubo envío queda `not_applicable`.
+La consulta lee SQLite sin contactar
+al proveedor ni abrir la sesión local.
 
 Si un límite anterior está dañado cuando llega el siguiente intento, la
 contabilidad de ese intento queda pendiente. Tras restaurar la evidencia,

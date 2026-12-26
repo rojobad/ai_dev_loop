@@ -21,6 +21,11 @@ from ai_dev_loop.scheduler.application.contracts import (
     SchedulerEngineErrorKind,
     usage_statistics_corrupt,
 )
+from ai_dev_loop.scheduler.application.cursor_usage import (
+    sdk_event_parts,
+    unsent_preflight,
+    verify_sdk_usage,
+)
 from ai_dev_loop.scheduler.application.token_usage_capture import MAX_USAGE_OBSERVATION_BYTES
 from ai_dev_loop.scheduler.domain.codex_contract import (
     CODEX_ATTEMPT_EFFECT_KINDS,
@@ -34,6 +39,7 @@ from ai_dev_loop.scheduler.domain.cursor_contract import (
     RUN_CURSOR_TURN_EFFECT_KIND,
 )
 from ai_dev_loop.scheduler.domain.token_usage import (
+    CursorEvidence,
     NormalizedUsage,
     ProviderNativeUsage,
     RunUsageReport,
@@ -179,12 +185,7 @@ def _attempt_from_authenticated(
     effect = effect_kind if effect_kind is not None else str(row["effect_kind"])
     if effect not in _INFERENCE_EFFECTS:
         return None
-    if (
-        effect == RUN_CURSOR_TURN_EFFECT_KIND
-        and outcome is not None
-        and outcome.get("failure_kind") == "cursor_sdk_preflight_failed"
-        and not outcome.get("native_run_id")
-    ):
+    if effect == RUN_CURSOR_TURN_EFFECT_KIND and outcome is not None and unsent_preflight(outcome):
         return None
     attempt_id = str(row["attempt_id"])
     run_id = str(row["run_id"])
@@ -231,6 +232,7 @@ def _attempt_from_authenticated(
 
 def _load_published_observations(
     *,
+    event_parts: CursorEvidence | None = None,
     artifacts: ReadOnlyProtectedArtifactStore,
     publisher: _Attempt | None,
     publisher_attempt_id: str,
@@ -302,12 +304,21 @@ def _load_published_observations(
             continue
         _checkpoint(checkpoint)
         try:
-            artifacts.read_verified_bytes(
+            source = artifacts.read_verified_bytes(
                 run_id,
                 observation.source_artifact_path,
                 expected_sha256=observation.source_artifact_sha256,
                 max_bytes=_SOURCE_ARTIFACT_READ_LIMIT,
             )
+            if (
+                observation.provider == "cursor"
+                and publisher_invocation.get("runtime") == "sdk-local"
+            ):
+                verify_sdk_usage(
+                    artifacts, observation, publisher_invocation, outcome, source, digest
+                )
+                if event_parts is not None:
+                    sdk_event_parts(json.loads(source), observation, event_parts)
         except Exception:
             diagnostics.append("usage_observation_integrity_error")
             if logical_attempt_id is not None:
@@ -727,7 +738,7 @@ def _validated_codex_selection(
 ) -> tuple[CodexBoundary, CodexRevision] | None:
     """Validate the same SQLite evidence for public reads and backfill readiness."""
     selection = selected(conn, attempt["attempt_id"])
-    if selection is None or not loaded:
+    if selection is None or (not loaded and not selection[0].rollout):
         return selection
     bound, revision = selection
     # A rejected incoming publication can have a different envelope. The
@@ -737,9 +748,31 @@ def _validated_codex_selection(
         or bound.run_id != attempt["run_id"]
         or bound.run_id != payload.run_id
         or bound.dispatch_id != attempt["dispatch_id"]
-        or bound.fence != attempt["completion_fence_id"]
+        or (
+            bound.fence != attempt["completion_fence_id"]
+            and not (
+                bound.rollout
+                and not bound.envelope
+                and bound.fence is None
+                and payload.terminal_status == "uncertain"
+                and attempt["status"] == "cancelled"
+            )
+        )
         or bound.fence != fact["completion_fence_id"]
-        or bound.envelope != fact["binding_sha256"]
+        or (
+            (bound.rollout or bound.fallback_task)
+            and bound.launch_digest != attempt["launch_intent_sha256"]
+        )
+        or (bound.envelope is not None and bound.envelope != fact["binding_sha256"])
+        or (
+            bound.envelope is None
+            and (
+                not bound.rollout
+                or bound.bootstrap
+                or fact["binding_kind"] != "ledger_attempt"
+                or attempt["status"] not in ("cancelled", "uncertain")
+            )
+        )
         or (
             payload.settlement_status != "conflict"
             and bound.envelope != attempt["completion_envelope_sha256"]
@@ -916,7 +949,7 @@ class TokenUsageReadService:
             rows = conn.execute(
                 """
                 SELECT attempt.attempt_id, attempt.run_id, attempt.dispatch_id, attempt.status,
-                       attempt.completion_fence_id, attempt.completion_envelope_sha256,
+                       attempt.completion_fence_id, attempt.completion_envelope_sha256,attempt.launch_intent_sha256,
                        effect.effect_kind, effect.effect_payload
                 FROM scheduler_attempts AS attempt
                 JOIN scheduler_effects AS effect
@@ -1007,7 +1040,7 @@ class TokenUsageReadService:
                         completeness[attempt_id] = False
                         continue
                     bound, revision = selection
-                    if not loaded:
+                    if not loaded and not bound.rollout:
                         diagnostics.append(revision.diagnostic or "codex_missing_boundary")
                         completeness[attempt_id] = False
                         continue

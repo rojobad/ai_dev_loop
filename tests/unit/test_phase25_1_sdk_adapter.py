@@ -988,6 +988,96 @@ def test_failed_health_closes_bridge_and_adapter_uses_no_sdk_private_surface(
         assert private_name not in source
 
 
+def test_safe_payload_marks_non_numeric_usage_without_persisting_the_value(
+    git_repo: Path,
+    isolated_xdg: Path,
+) -> None:
+    adapter = _adapter(git_repo, isolated_xdg, FakeClient())
+    malformed = adapter._safe_payload(
+        {
+            "type": "usage",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 20,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "total_tokens": 30,
+                "reasoning_tokens": "unknown",
+            },
+        }
+    )
+    omitted = adapter._safe_payload(
+        {
+            "type": "usage",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 20,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "total_tokens": 30,
+            },
+        }
+    )
+    zero = adapter._safe_payload(
+        {
+            "type": "usage",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 20,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "total_tokens": 30,
+                "reasoning_tokens": 0,
+            },
+        }
+    )
+    secret = adapter._safe_payload(
+        {
+            "type": "usage",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 20,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "total_tokens": 30,
+                "reasoning_tokens": SECRET,
+            },
+        }
+    )
+    assert malformed["usage"]["rejected"] is True
+    assert "reasoning_tokens" not in malformed["usage"]
+    assert "unknown" not in str(malformed)
+    assert "rejected" not in omitted["usage"]
+    assert omitted["usage"]["total_tokens"] == 30
+    assert "rejected" not in zero["usage"]
+    assert zero["usage"]["reasoning_tokens"] == 0
+    assert secret["usage"]["rejected"] is True
+    assert SECRET not in str(secret)
+
+    counters = {
+        "input_tokens": 10,
+        "output_tokens": 20,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "total_tokens": 30,
+    }
+    after = adapter._safe_payload(
+        {"type": "usage", "usage": {**counters, "reasoning_tokens": "unknown", "rejected": False}}
+    )
+    before = adapter._safe_payload(
+        {"type": "usage", "usage": {"rejected": False, **counters, "reasoning_tokens": "unknown"}}
+    )
+    manufactured = adapter._safe_payload(
+        {"type": "usage", "usage": {**counters, "rejected": True, "note": "extension"}}
+    )
+    assert after["usage"]["rejected"] is True
+    assert before["usage"]["rejected"] is True
+    assert "unknown" not in str(after) and "unknown" not in str(before)
+    assert "rejected" not in manufactured["usage"]
+    assert manufactured["usage"]["note"] == "extension"
+    assert manufactured["usage"]["total_tokens"] == 30
+
+
 def test_adapter_context_owns_bridge_on_normal_and_exceptional_exit(
     git_repo: Path,
     isolated_xdg: Path,

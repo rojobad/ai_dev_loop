@@ -9,7 +9,7 @@ import os
 import signal
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,6 +55,7 @@ from ai_dev_loop.scheduler.application.cursor_sdk_journal import (
     append_sdk_journal,
     authenticate_sdk_journal,
     authenticate_sdk_recovery_journal,
+    checkpoint_usage,
 )
 from ai_dev_loop.scheduler.application.cursor_sdk_progress import (
     NATIVE_HANDLE_BOUND,
@@ -65,6 +66,7 @@ from ai_dev_loop.scheduler.application.cursor_sdk_progress import (
     inspect_sdk_wait,
     seal_interrupted_sdk_wait_progress,
 )
+from ai_dev_loop.scheduler.application.cursor_usage import discovery_receipt
 from ai_dev_loop.scheduler.application.token_usage_capture import (
     CursorUsageEvent,
     capture_cursor_usage_evidence_safely,
@@ -102,6 +104,10 @@ from ai_dev_loop.scheduler.domain.effects import CURSOR_ATTEMPT_EFFECT_KINDS
 from ai_dev_loop.scheduler.infrastructure.paths import (
     resolve_run_relative_path,
     run_artifact_root,
+)
+from ai_dev_loop.scheduler.infrastructure.protected_artifacts import (
+    ProtectedArtifactError,
+    ProtectedArtifactStore,
 )
 from ai_dev_loop.state import (
     RUN_STATE_SCHEMA_VERSION_FRESH,
@@ -502,6 +508,11 @@ def _sdk_uncertainty_payload(
         payload.update(_existing_sdk_capture_payload(evidence, run_root, attempt_id=attempt_id))
         return payload
     records = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    records = [
+        item
+        for item in records
+        if isinstance(item, dict) and item.get("kind") != "usage_checkpoint"
+    ]
     kinds = [str(item.get("kind", "")) for item in records if isinstance(item, dict)]
     if effect_kind == CREATE_CHAT_EFFECT_KIND:
         failure_kind = "cursor_sdk_create_uncertain"
@@ -928,7 +939,9 @@ def _run_sdk_create_operation(
         adapter.close()
 
 
-def _cursor_usage_from_envelope(envelope: CursorSdkEnvelope) -> object | None:
+def _cursor_usage_from_envelope(
+    envelope: CursorSdkEnvelope, agent_id: str, native_run_id: str | None
+) -> object | None:
     """Return only an explicit public SDK usage-message payload."""
 
     payload: object = envelope.payload
@@ -937,6 +950,12 @@ def _cursor_usage_from_envelope(envelope: CursorSdkEnvelope) -> object | None:
     message = payload.get("sdk_message", payload)
     if not isinstance(message, dict) or message.get("type") != "usage":
         return None
+    for container in (payload, message):
+        if (
+            container.get("agent_id", agent_id) != agent_id
+            or container.get("run_id", native_run_id) != native_run_id
+        ):
+            return None
     usage = message.get("usage")
     return usage if isinstance(usage, dict) else None
 
@@ -959,6 +978,19 @@ def _safe_cursor_usage_metadata(usage: object) -> dict[str, object] | None:
     }
 
 
+def _cursor_usage_rejected(usage: object) -> bool:
+    """Record capture rejection before sanitizing untrusted counters."""
+    if usage is None:
+        return False
+    from ai_dev_loop.scheduler.domain.token_usage import normalize_cursor_usage
+
+    try:
+        normalize_cursor_usage(usage)
+    except ValueError:
+        return True
+    return False
+
+
 def _cursor_sdk_capture_complete(status: str | None) -> bool:
     """Return whether a native terminal status proves the usage capture complete."""
 
@@ -977,6 +1009,7 @@ def _sdk_capture_payload(
     truncated: bool,
     capture_complete: bool,
     terminal: CursorSdkTerminalRun | None = None,
+    observed_terminal: CursorSdkTerminalRun | None = None,
     stream_usages: tuple[CursorUsageEvent, ...] = (),
     has_completion: bool = False,
 ) -> dict[str, object]:
@@ -994,7 +1027,23 @@ def _sdk_capture_payload(
     events_sha = sha256_file(events_path)
     stderr_sha = sha256_file(stderr_path)
     stderr_stored = stderr_path.stat().st_size
-    terminal_usage = asdict(terminal.usage) if terminal is not None and terminal.usage else None
+    terminal_bound = terminal is None or (
+        terminal.run_id == native_run_id and terminal.agent_id == agent_id
+    )
+    terminal_usage = (
+        asdict(terminal.usage)
+        if terminal_bound and terminal is not None and terminal.usage
+        else None
+    )
+    observed_usage = None
+    if observed_terminal is not None:
+        terminal_bound = (
+            terminal_bound
+            and observed_terminal.agent_id == agent_id
+            and observed_terminal.run_id == native_run_id
+        )
+        if terminal_bound and observed_terminal.usage:
+            observed_usage = asdict(observed_terminal.usage)
     metadata = {
         "schema_version": CURSOR_SDK_CAPTURE_SCHEMA_VERSION,
         "runtime": "sdk-local",
@@ -1012,12 +1061,34 @@ def _sdk_capture_payload(
         "stderr_sha256": stderr_sha,
         "stderr_stored_bytes": stderr_stored,
         "stderr_truncated": False,
-        "usage": _safe_cursor_usage_metadata(terminal_usage),
+        "usage": _safe_cursor_usage_metadata(
+            terminal_usage if terminal_usage is not None else observed_usage
+        ),
+        **(
+            {"usage_rejected": True}
+            if _cursor_usage_rejected(
+                terminal_usage if terminal_usage is not None else observed_usage
+            )
+            else {}
+        ),
+        **(
+            {
+                "get_run_usage": _safe_cursor_usage_metadata(observed_usage),
+                **(
+                    {"get_run_usage_rejected": True}
+                    if _cursor_usage_rejected(observed_usage)
+                    else {}
+                ),
+            }
+            if observed_usage is not None and terminal_usage is not None
+            else {}
+        ),
         "stream_usage": [
             {
                 "offset": item.offset,
                 "ordinal": item.ordinal,
                 "usage": _safe_cursor_usage_metadata(item.usage),
+                **({"rejected": True} if _cursor_usage_rejected(item.usage) else {}),
             }
             for item in stream_usages
         ],
@@ -1040,10 +1111,12 @@ def _sdk_capture_payload(
         "final_response_path": final_rel if final_sha else None,
         "final_response_sha256": final_sha,
     }
-    if native_run_id is not None:
+    if not terminal_bound:
+        payload["usage_diagnostics"] = ["cursor_usage_identity_mismatch"]
+    elif native_run_id is not None:
         logical_attempt_id = str(evidence.get("source_attempt_id") or attempt_id)
         logical_dispatch_id = str(evidence.get("source_dispatch_id") or evidence["dispatch_id"])
-        terminal_usages = (terminal_usage,) if terminal_usage is not None else ()
+        terminal_usages = tuple(u for u in (observed_usage, terminal_usage) if u is not None)
         usage_result = capture_cursor_usage_evidence_safely(
             run_root=run_root,
             run_id=str(evidence["run_id"]),
@@ -1927,8 +2000,17 @@ def _run_sdk_turn_operation(
 
         def capture(envelope: CursorSdkEnvelope) -> None:
             nonlocal stored, truncated
-            usage = _cursor_usage_from_envelope(envelope)
+            usage = _cursor_usage_from_envelope(envelope, agent_id, native_run_id)
             if usage is not None:
+                with suppress(Exception):
+                    checkpoint_usage(
+                        journal,
+                        offset=envelope.offset,
+                        usage=usage,
+                        native_run_id=native_run_id,
+                        attempt_id=attempt_id,
+                        dispatch_id=str(evidence["dispatch_id"]),
+                    )
                 stream_usages.append(
                     CursorUsageEvent(
                         offset=envelope.offset,
@@ -2058,12 +2140,17 @@ def _run_sdk_turn_operation(
             status_text=(run_root / after_rel).read_text(encoding="utf-8"),
             artifact_id=attempt_id,
         )
+        bindings = capture_payload.get("usage_observations")
+        publication = {}
+        if isinstance(bindings, list) and len(bindings) == 1:
+            publication["usage_observation_sha256"] = bindings[0]["sha256"]
         append_sdk_journal(
             journal,
             kind="terminal",
             payload={
                 **base,
                 "native_run_id": native_run_id,
+                **publication,
                 "outcome": "success" if has_completion else "failed",
             },
             schema_version=journal_version,
@@ -2324,6 +2411,9 @@ def _run_sdk_reconciliation_operation(
     candidate_final_statuses: dict[str, str] = {}
     abort_requested = evidence.get("abort_requested") is True
     capture_payload: dict[str, object] = {}
+    usage_terminal: CursorSdkTerminalRun | None = None
+    stream_usages: list[CursorUsageEvent] = []
+    truncated = False
     blocker_ok = True
     try:
         opened = adapter.open()
@@ -2378,6 +2468,7 @@ def _run_sdk_reconciliation_operation(
                     if observed.failure is not None or observed.value is None:
                         all_stopped = False
                         break
+                    candidate = observed.value
                     status = observed.value.status.lower()
                     if status not in {"finished", "failed", "cancelled", "canceled", "error"}:
                         cancelled = adapter.cancel(agent_id, candidate_id)
@@ -2398,7 +2489,10 @@ def _run_sdk_reconciliation_operation(
                         }:
                             all_stopped = False
                             break
+                        candidate = confirmed.value
                         status = confirmed.value.status.lower()
+                    if candidate_id == native_run_id and _prompt_journal_authorizes_send(records):
+                        usage_terminal = candidate
                     candidate_final_statuses[candidate_id] = status
                 outcome = "abort_reconciled" if all_stopped else "native_unavailable"
             terminal: CursorSdkTerminalRun | None = None
@@ -2439,16 +2533,18 @@ def _run_sdk_reconciliation_operation(
                                         terminal = None
                                         outcome = "native_unavailable"
                     if terminal is not None:
+                        usage_terminal = terminal
                         final_status = terminal.status
                         candidate_final_statuses[native_run_id] = terminal.status.lower()
                         if terminal.status.lower() == "finished" and bool(terminal.text):
                             stored = 0
                             truncated = False
-                            stream_usages: list[CursorUsageEvent] = []
 
                             def capture(envelope: CursorSdkEnvelope) -> None:
                                 nonlocal stored, truncated
-                                usage = _cursor_usage_from_envelope(envelope)
+                                usage = _cursor_usage_from_envelope(
+                                    envelope, agent_id, native_run_id
+                                )
                                 if usage is not None:
                                     stream_usages.append(
                                         CursorUsageEvent(
@@ -2481,12 +2577,71 @@ def _run_sdk_reconciliation_operation(
                                     os.close(descriptor)
                                 stored += len(line)
 
-                            replayed = adapter.stream(
-                                agent_id,
-                                native_run_id,
-                                mode="replay",
-                                on_envelope=capture,
-                            )
+                            discovery = None
+                            if (
+                                journal_native is None
+                                and not abort_requested
+                                and _prompt_journal_authorizes_send(records)
+                                and candidate_run_ids == [native_run_id]
+                                and native_run_id not in baseline
+                                and terminal.run_id == native_run_id
+                                and terminal.agent_id == agent_id
+                            ):
+                                # No operational reconciliation record exists on timeout.
+                                # Freeze the verified read before entering the stream.
+                                with suppress(OSError, ValueError, ProtectedArtifactError):
+                                    discovery = ProtectedArtifactStore(
+                                        run_root.parent.parent
+                                    ).publish_or_verify_bytes(
+                                        str(evidence["run_id"]),
+                                        f"usage/discovery/{attempt_id}.json",
+                                        discovery_receipt(
+                                            evidence,
+                                            native_run_id,
+                                            _safe_cursor_usage_metadata(asdict(terminal.usage))
+                                            if terminal.usage
+                                            else None,
+                                        ),
+                                        max_bytes=16384,
+                                    )
+                            try:
+                                replayed = adapter.stream(
+                                    agent_id,
+                                    native_run_id,
+                                    mode="replay",
+                                    on_envelope=capture,
+                                )
+                            except _DEADLINE_EXCEPTIONS as exc:
+                                if (stream_usages or terminal.usage) and (
+                                    native_run_id == journal_native or discovery is not None
+                                ):
+                                    with suppress(Exception):
+                                        partial = _sdk_capture_payload(
+                                            evidence,
+                                            run_root,
+                                            attempt_id=attempt_id,
+                                            agent_id=agent_id,
+                                            native_run_id=native_run_id,
+                                            status=None,
+                                            stored=stored,
+                                            truncated=truncated,
+                                            capture_complete=False,
+                                            observed_terminal=terminal,
+                                            stream_usages=tuple(stream_usages),
+                                        )
+                                        raise CursorSdkOperationTimeout(
+                                            str(exc),
+                                            capture_payload={
+                                                "usage_replay_interrupted": True,
+                                                **(
+                                                    {"usage_discovery_sha256": discovery.sha256}
+                                                    if discovery
+                                                    else {}
+                                                ),
+                                                **partial,
+                                            },
+                                        ) from exc
+                                raise
                             if replayed.failure is not None or replayed.value is None:
                                 outcome = "native_unavailable"
                             else:
@@ -2508,6 +2663,7 @@ def _run_sdk_reconciliation_operation(
                                     truncated=truncated,
                                     capture_complete=_cursor_sdk_capture_complete(terminal.status),
                                     terminal=terminal,
+                                    observed_terminal=usage_terminal,
                                     stream_usages=tuple(stream_usages),
                                     has_completion=True,
                                 )
@@ -2545,6 +2701,30 @@ def _run_sdk_reconciliation_operation(
         adapter.close()
     if not blocker_ok:
         outcome = "native_unavailable"
+    if (
+        not capture_payload
+        and usage_terminal
+        and (usage_terminal.usage or stream_usages)
+        and native_run_id
+    ):
+        # Reuse the terminal read already made by recovery, including abort.
+        # No extra SDK request, output installation or new recovery authority.
+        try:
+            capture_payload = _sdk_capture_payload(
+                evidence,
+                run_root,
+                attempt_id=attempt_id,
+                agent_id=agent_id,
+                native_run_id=native_run_id,
+                status=usage_terminal.status,
+                stored=events_path.stat().st_size,
+                truncated=truncated,
+                stream_usages=tuple(stream_usages),
+                capture_complete=_cursor_sdk_capture_complete(usage_terminal.status),
+                terminal=usage_terminal,
+            )
+        except Exception:
+            capture_payload = {"usage_diagnostics": ["cursor_usage_publication_failed"]}
 
     record_model = (
         CursorSdkReconciliationRecordV2
@@ -2592,6 +2772,31 @@ def _run_sdk_reconciliation_operation(
             else None
         ),
     )
+    bindings = capture_payload.get("usage_observations")
+    diagnostics = capture_payload.get("usage_diagnostics")
+    if (
+        isinstance(record, CursorSdkReconciliationRecordV1)
+        and isinstance(bindings, list)
+        and len(bindings) == 1
+    ):
+        record = record.model_copy(update={"usage_observation_sha256": bindings[0]["sha256"]})
+    elif (
+        isinstance(record, CursorSdkReconciliationRecordV1)
+        and native_run_id
+        and record.candidate_run_ids == (native_run_id,)
+        and not bindings
+        and isinstance(capture_payload.get("metadata_sha256"), str)
+        and isinstance(diagnostics, list)
+    ):
+        # Pin diagnostic-only metadata before the worker can disappear.
+        if "conflicting_cursor_usage_evidence" in diagnostics:
+            record = record.model_copy(
+                update={"usage_conflict_metadata_sha256": capture_payload["metadata_sha256"]}
+            )
+        elif "invalid_cursor_usage_evidence" in diagnostics:
+            record = record.model_copy(
+                update={"usage_invalid_metadata_sha256": capture_payload["metadata_sha256"]}
+            )
     record_rel = cursor_sdk_reconciliation_record_rel(
         source_attempt_id,
         attempt_id,
@@ -2767,6 +2972,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             if isinstance(exc, CursorSdkOperationTimeout):
                 diagnostic_payload.update(exc.capture_payload)
+        if effect_kind == RECONCILE_CURSOR_SDK_RUN_EFFECT_KIND and isinstance(
+            exc, CursorSdkOperationTimeout
+        ):
+            diagnostic_payload.update(exc.capture_payload)
         failure_exit_code = 124 if sdk_timed_out else 1
         return _write_attempt_artifacts(
             stdout_path=stdout_path,

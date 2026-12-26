@@ -268,6 +268,14 @@ preflight, reconciliación, sondas y efectos que no son inferencia no consumen
 tokens por sí mismos. Un reintento de inferencia real cuenta; repetir la
 publicación de la misma observación no.
 
+Un fallo, timeout o aborto conserva su consumo verificable. Codex atribuye
+el intervalo medido al intento que lo produjo, aunque se recupere en otro
+run. En Cursor SDK, el resultado acumulado confirmado puede completar el
+importe parcial del mismo envío. La lectura de conciliación queda fuera
+del número de inferencias. El estado operativo y la cobertura se muestran
+por separado. Los filtros, el periodo de la cohorte y la zona IANA siguen
+los contratos DUX-06/09.
+
 La consulta conserva los límites de 366 días, 10.000 runs de la cohorte,
 100.000 intentos de inferencia del alcance, 5 segundos y 240 KiB. El plazo
 incluye la lectura acotada de hechos SQLite, o de artefactos en un ledger

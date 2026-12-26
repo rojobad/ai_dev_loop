@@ -642,6 +642,31 @@ def test_s03_ack_barrier_converges_without_a_second_observation(
     )
 
 
+def _assert_single_promoted_cursor_fact(
+    store: SqliteSchedulerStore, run_id: str, rows: list[sqlite3.Row]
+) -> None:
+    assert len(rows) == 2
+    original, active = sorted(rows, key=lambda item: item["capture_complete"])
+    (fact,) = [row for row in _facts(store, run_id) if row["provider"] == "cursor"]
+    assert original["availability"] == "partial"
+    assert active["availability"] == "known"
+    assert (
+        original["logical_attempt_id"]
+        == active["logical_attempt_id"]
+        == original["publisher_attempt_id"]
+    )
+    assert (
+        active["publisher_attempt_id"]
+        == fact["publisher_attempt_id"]
+        != original["publisher_attempt_id"]
+    )
+    assert active["source_digest"] != original["source_digest"]
+    assert json.loads(fact["source_digests"]) == [active["source_digest"]]
+    payload = json.loads(fact["fact_payload"])
+    assert payload["observation_ids"] == [active["observation_id"]]
+    assert payload["import_origin"] == fact["import_origin"] == "reconciliation"
+
+
 def test_s03_deadline_reconciliation_counts_the_source_attempt_once(
     git_repo: Path,
     isolated_xdg: Path,
@@ -665,8 +690,9 @@ def test_s03_deadline_reconciliation_counts_the_source_attempt_once(
     completed = _tick_until_kind(tick, store, run_id, "completed", limit=160)
     assert completed.kind == "completed"  # type: ignore[attr-defined]
     cursor_rows = [row for row in _observations(store, run_id) if str(row["provider"]) == "cursor"]
-    assert len(cursor_rows) == 1
-    _assert_counters(cursor_rows[0], _DEADLINE_USAGE, _DEADLINE_NORMALIZED)
+    _assert_single_promoted_cursor_fact(store, run_id, cursor_rows)
+    for item in cursor_rows:
+        _assert_counters(item, _DEADLINE_USAGE, _DEADLINE_NORMALIZED)
     with store.begin_read() as conn:
         source_attempts = {
             str(row["attempt_id"])
@@ -722,8 +748,9 @@ def test_s03_no_progress_replay_keeps_one_observation_and_one_send(
     cursor_rows = [
         item for item in _observations(store, run_id) if str(item["provider"]) == "cursor"
     ]
-    assert len(cursor_rows) == 1
-    _assert_counters(cursor_rows[0], _CURSOR_USAGE, _CURSOR_NORMALIZED)
+    _assert_single_promoted_cursor_fact(store, run_id, cursor_rows)
+    for item in cursor_rows:
+        _assert_counters(item, _CURSOR_USAGE, _CURSOR_NORMALIZED)
     assert counter.read_text(encoding="utf-8") == "1"
 
 
@@ -913,8 +940,8 @@ def test_f01_reconciliation_write_failure_keeps_a_statistics_obligation(
     recovered = [
         row for row in _observations(restarted.store, run_id) if str(row["provider"]) == "cursor"
     ]
-    assert len(recovered) == 1
-    assert str(recovered[0]["observation_id"]) == str(retained[0]["observation_id"])
+    _assert_single_promoted_cursor_fact(restarted.store, run_id, recovered)
+    assert any(dict(item) == dict(retained[0]) for item in recovered)
     _assert_counters(recovered[0], _DEADLINE_USAGE, _DEADLINE_NORMALIZED)
     assert str(recovered[0]["logical_attempt_id"]) == str(fact["logical_attempt_id"])
     recovered_fact = next(
