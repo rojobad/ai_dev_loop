@@ -89,7 +89,7 @@ _SECOND_REVIEW_NORMALIZED = {
     "total_tokens": 15,
 }
 _CURSOR_USAGE = {
-    "input_tokens": 4820,
+    "input_tokens": 7380,
     "output_tokens": 139,
     "cache_read_tokens": 2560,
     "cache_write_tokens": 0,

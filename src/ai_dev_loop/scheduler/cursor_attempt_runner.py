@@ -22,6 +22,7 @@ from ai_dev_loop.integrations.cursor_sdk.adapter import (
     CursorSdkOperationBudgetExhausted,
     bind_cursor_sdk_operation_deadline,
     build_cursor_sdk_client_config,
+    installed_sdk_version,
     reset_cursor_sdk_operation_deadline,
 )
 from ai_dev_loop.integrations.cursor_sdk.port import (
@@ -2893,7 +2894,9 @@ def main(argv: list[str] | None = None) -> int:
             stdout_payload={"failure_kind": "pre_execution_guard_failed"},
         )
 
+    sdk_version: str | None = None
     try:
+        sdk_version = installed_sdk_version() or None
         if effect_kind == CREATE_CHAT_EFFECT_KIND:
             cursor_outcome = _run_sdk_create(evidence, run_root, attempt_id=args.attempt_id)
             raw_returncode = cursor_outcome.get("returncode", 0)
@@ -2946,7 +2949,10 @@ def main(argv: list[str] | None = None) -> int:
             failure_kind = "cursor_sdk_reconciliation_failed"
         else:
             failure_kind = "cursor_turn_execution_failed"
-        diagnostic_payload: dict[str, object] = {"failure_kind": failure_kind}
+        diagnostic_payload: dict[str, object] = {
+            "failure_kind": failure_kind,
+            "installed_sdk_version": sdk_version,
+        }
         if native_state_unavailable or conversation_disposed:
             diagnostic_payload.update(
                 {
@@ -3000,6 +3006,7 @@ def main(argv: list[str] | None = None) -> int:
             stdout_payload=diagnostic_payload,
         )
 
+    cursor_outcome["installed_sdk_version"] = sdk_version
     return _finalize_success_artifacts(
         stdout_path=stdout_path,
         stderr_path=stderr_path,

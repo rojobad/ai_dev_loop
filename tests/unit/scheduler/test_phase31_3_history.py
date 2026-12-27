@@ -16,7 +16,8 @@ from ai_dev_loop.scheduler.application.usage_recalculate import (
     parse_usage_recalculate_request,
     run_usage_recalculate,
 )
-from ai_dev_loop.scheduler.domain.token_usage import normalize_codex_usage
+from ai_dev_loop.scheduler.domain.token_usage import normalize_codex_usage, normalize_cursor_usage
+from ai_dev_loop.scheduler.domain.usage_publication import verify_published_counters
 from ai_dev_loop.scheduler.domain.usage_recalculate import (
     CURSOR_CLI_CACHE_SEMANTICS_PROVEN,
     authorized_digest,
@@ -69,6 +70,27 @@ def test_h02_historical_formats_do_not_invent_cli_totals() -> None:
     assert parse_cursor_cli_jsonl(jsonl) == cli
     assert public_rollout_error("codex_rollout_unverified") == "codex_rollout_unverified"
     assert public_rollout_error("/home/secret/session") is None
+
+
+def test_cursor_historical_publication_preserves_original_counters_and_totals() -> None:
+    raw = json.loads((FIXTURES / "cursor-sdk-usage.json").read_text())
+    with pytest.raises(ValueError, match="total_tokens"):
+        normalize_cursor_usage(raw)
+    saved = detect_cursor_sdk_usage(raw)
+    assert saved is not None
+    native, normalized = saved
+    assert native.input_tokens == normalized.input_uncached == 11
+    assert normalized.input_total == 16
+    assert normalized.total_tokens == 23
+    verify_published_counters("cursor", native, normalized)
+    current, same = normalize_cursor_usage({**raw, "input_tokens": 16})
+    assert same == normalized
+    verify_published_counters("cursor", current, same)
+    assert detect_cursor_sdk_usage({**raw, "total_tokens": 24}) is None
+    with pytest.raises(ValueError, match="contradict"):
+        verify_published_counters(
+            "cursor", native, normalized.model_copy(update={"input_total": 17})
+        )
 
 
 def test_h02_digest_and_containment_reject_fabricated_admission() -> None:

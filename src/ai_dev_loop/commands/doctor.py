@@ -13,6 +13,7 @@ from ai_dev_loop.config import resolve_effective_config
 from ai_dev_loop.integrations.codex.install import doctor_integration_checks
 from ai_dev_loop.integrations.codex.windows_home import CODEX_DESKTOP_HOME_ENV
 from ai_dev_loop.integrations.codex.wsl_invocation import WSL_DISTRO_ENV
+from ai_dev_loop.integrations.cursor_sdk.adapter import installed_sdk_version, supported_sdk_version
 from ai_dev_loop.paths import cache_dir, config_dir, ensure_app_dirs, schema_path, state_dir
 from ai_dev_loop.process import run_process
 from ai_dev_loop.runners.git import discover_repository
@@ -51,6 +52,9 @@ def render_doctor(*, repo_path: Path | None = None, output: str = "text") -> str
     add("git", git_path is not None, git_path or "not found")
     agent_path = shutil.which("agent")
     add("cursor_cli", agent_path is not None, agent_path or "not found")
+    sdk_version = installed_sdk_version()
+    if sdk_version:
+        add("cursor_sdk_version", supported_sdk_version(sdk_version), sdk_version)
     codex_path = shutil.which("codex")
     add("codex_cli", codex_path is not None, codex_path or "not found")
 

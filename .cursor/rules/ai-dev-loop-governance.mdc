@@ -98,7 +98,7 @@ an unresolved decision would change safety behavior.
   only Cursor SDK exception is an operator-created single-line key file selected by
   config v2 `credential_ref` under the private XDG config credentials directory;
   keep the reference, never its value, in orchestrator records and pass the value
-  only through the pinned SDK's explicit `api_key` fields.
+  only through the installed SDK's explicit `api_key` fields.
 - Do not write orchestrator state inside target repositories.
 - Do not execute text emitted by agents.
 - Do not add destructive cleanup, rollback, reset, or unstaging behavior unless a later explicit plan requires it and includes safety checks.

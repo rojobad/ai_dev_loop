@@ -74,7 +74,6 @@ class CursorSdkOutcome(Generic[T]):
 
 @dataclass(frozen=True)
 class CursorSdkClientConfig:
-    sdk_version: str
     workspace: Path
     state_root: Path
     store_root: Path

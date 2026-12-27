@@ -332,7 +332,7 @@ def detect_cursor_sdk_usage(raw: object) -> tuple[ProviderNativeUsage, Normalize
     if isinstance(raw, dict) and isinstance(raw.get("usage"), dict):
         payload = raw["usage"]
     try:
-        return normalize_cursor_usage(payload)
+        return normalize_cursor_usage(payload, recorded=True)
     except Exception:
         return None
 

@@ -1,4 +1,4 @@
-"""Pinned Cursor SDK 1.0.37 adapter using only its public Python surface."""
+"""Cursor SDK adapter using only its public Python surface."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, cast
 
-from ai_dev_loop.config import CURSOR_SDK_VERSION, CursorSdkSection
+from ai_dev_loop.config import CursorSdkSection
 from ai_dev_loop.integrations.cursor_sdk.port import (
     CursorSdkAgentIdentity,
     CursorSdkBridgeHealth,
@@ -100,8 +100,25 @@ def operation_budget_remaining() -> float | None:
     return deadline - time.monotonic()
 
 
+def installed_sdk_version() -> str:
+    try:
+        return importlib.metadata.version("cursor-sdk")
+    except importlib.metadata.PackageNotFoundError:
+        return ""
+
+
+def supported_sdk_version(version: str) -> bool:
+    """The SDK extra supplies packaging. Older SDKs double-count cached input."""
+    try:
+        from packaging.version import Version
+
+        return Version(version) >= Version("1.1.0")
+    except (ImportError, ValueError):
+        return False
+
+
 def resolve_cursor_sdk_native_bridge_command() -> tuple[str, ...]:
-    """Resolve the pinned bridge and packaged native-store initializer.
+    """Resolve the bundled bridge and packaged native-store initializer.
 
     The initializer derives the public JavaScript SDK modules from the original
     bridge entrypoint, so this resolver never bakes a development checkout or
@@ -112,8 +129,6 @@ def resolve_cursor_sdk_native_bridge_command() -> tuple[str, ...]:
         distribution = importlib.metadata.distribution("cursor-sdk")
     except importlib.metadata.PackageNotFoundError as exc:
         raise CursorSdkPathError("cursor_sdk_distribution_unavailable") from exc
-    if distribution.version != CURSOR_SDK_VERSION:
-        raise CursorSdkPathError("cursor_sdk_distribution_version_mismatch")
     try:
         bridge_root = Path(str(distribution.locate_file("cursor_sdk/_vendor/bridge"))).resolve(
             strict=True
@@ -157,7 +172,6 @@ def build_cursor_sdk_client_config(
         require_existing_native_state=require_existing_native_state,
     )
     return CursorSdkClientConfig(
-        sdk_version=selection.sdk_version,
         workspace=paths.workspace,
         state_root=paths.state_root,
         store_root=paths.store_root,
@@ -234,7 +248,7 @@ class CursorSdkAdapter:
                 self._failure(CursorSdkErrorCode.SDK_UNAVAILABLE, CursorSdkOperation.OPEN)
             )
         installed_version = self._sdk_version(sdk)
-        if installed_version != self._config.sdk_version or installed_version != CURSOR_SDK_VERSION:
+        if not supported_sdk_version(installed_version):
             return CursorSdkOutcome.failed(
                 self._failure(CursorSdkErrorCode.VERSION_MISMATCH, CursorSdkOperation.OPEN)
             )
@@ -276,7 +290,7 @@ class CursorSdkAdapter:
                 )
             bridge_version = str(version.get("bridgeVersion", ""))
             protocol_version = str(version.get("protocolVersion", ""))
-            if not bridge_version or not protocol_version:
+            if not bridge_version or protocol_version != "sdk.v1":
                 self.close()
                 return CursorSdkOutcome.failed(
                     self._failure(CursorSdkErrorCode.INVALID_RESPONSE, CursorSdkOperation.OPEN)
@@ -462,7 +476,7 @@ class CursorSdkAdapter:
                 run = self._get_public_run(agent_id, run_id)
                 if hasattr(run, "client"):
                     run.client = view
-                # Pinned 1.0.37 reports supports("observe") == false even when
+                # Some SDK releases report supports("observe") == false even when
                 # public replay works. Invoke observe directly and never gate it.
                 # ObserveRun does not mutate a handle created by GetRun, so use
                 # the public wait operation for the authoritative terminal result.
@@ -617,7 +631,7 @@ class CursorSdkAdapter:
             return CursorSdkOutcome.failed(invalid)
         try:
             # Register the exact persisted run through get_run before cancel;
-            # detached cancel did not work in the pinned-version POC.
+            # detached cancel did not work in the original POC.
             run = self._get_public_run(agent_id, run_id)
             returned_agent_id = str(getattr(run, "agent_id", ""))
             returned_run_id = self._run_id(run)
@@ -664,11 +678,8 @@ class CursorSdkAdapter:
 
     def _sdk_version(self, sdk: Any) -> str:
         if self._sdk_loader is not None:
-            return str(getattr(sdk, "__version__", CURSOR_SDK_VERSION))
-        try:
-            return importlib.metadata.version("cursor-sdk")
-        except importlib.metadata.PackageNotFoundError:
-            return ""
+            return str(getattr(sdk, "__version__", ""))
+        return installed_sdk_version()
 
     def _local_options(self, sdk: Any) -> Any:
         store = (
@@ -886,6 +897,8 @@ class CursorSdkAdapter:
         elif self._is_error(exc, "AgentBusyError"):
             code = CursorSdkErrorCode.BUSY
             evidence_class = "typed"
+        elif self._is_error(exc, "FeatureUnavailableError"):
+            code = CursorSdkErrorCode.FEATURE_UNAVAILABLE
         elif self._is_error(exc, "InternalServerError"):
             native_codes = {
                 str(getattr(exc, "code", "")).lower(),

@@ -158,7 +158,9 @@ def verify_published_counters(
     normalized: NormalizedUsage,
 ) -> None:
     if provider == "cursor":
-        rebuilt_native, rebuilt = normalize_cursor_usage(native.model_dump(mode="json"))
+        rebuilt_native, rebuilt = normalize_cursor_usage(
+            native.model_dump(mode="json"), recorded=True
+        )
     else:
         rebuilt_native, rebuilt = normalize_codex_usage(native.model_dump(mode="json"))
     if rebuilt_native != native or rebuilt != normalized:
@@ -172,13 +174,6 @@ def verify_published_counters(
             or native.total_tokens is None
         ):
             raise ValueError("Cursor publication is missing a required native counter")
-        if native.input_tokens != normalized.input_uncached:
-            raise ValueError("Cursor native input is not the uncached counter")
-        if (
-            native.input_tokens + native.cache_read_tokens + native.cache_write_tokens
-            != normalized.input_total
-        ):
-            raise ValueError("Cursor normalized input does not include cache categories")
         leaves: tuple[int | None, ...] = (
             normalized.input_uncached,
             normalized.cache_read,

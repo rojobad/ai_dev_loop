@@ -412,7 +412,7 @@ def interrupted_sdk_usage(
         item = SdkUsageCheckpoint.model_validate_json(line)
         if not active or item.binding != key:
             raise ValueError("unbound SDK checkpoint")
-        batch.add(item.offset_key, item.native.model_dump() if item.native else None)
+        batch.add(item.offset_key, item.native.model_dump() if item.native else None, recorded=True)
     parts = batch.parts
     event_parts.conflict = batch.conflict
     event_parts.invalid = batch.invalid
@@ -632,7 +632,7 @@ def _metadata_totals(
             continue
         if metadata.get(key) is not None:
             candidates.append(metadata[key])
-    totals, invalid = validated_cursor_totals(tuple(candidates))
+    totals, invalid = validated_cursor_totals(tuple(candidates), recorded=True)
     return totals, invalid or rejected
 
 
@@ -651,6 +651,7 @@ def _metadata_events(metadata: dict[str, object]) -> CursorEventBatch:
             batch.add(
                 canonical_sha256(offset),
                 None if event.get("rejected") is True else event.get("usage"),
+                recorded=True,
             )
         else:
             batch.invalid = True

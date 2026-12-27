@@ -20,6 +20,7 @@ from ai_dev_loop.config import (
     CODEX_IMPLEMENTER_APPROVAL_POLICY,
     CODEX_IMPLEMENTER_SANDBOX,
     CODEX_REVIEW_REASONING_EFFORTS,
+    CursorSdkSelection,
 )
 from ai_dev_loop.scheduler.domain.codex_contract import (
     CODEX_IMPLEMENTER_RESERVATION_HOLD_BLOCK_KINDS,
@@ -141,7 +142,7 @@ class CursorSdkBinding(DomainModel):
 
     schema_version: Literal[1, 2] = 1
     runtime: Literal["sdk-local"] = "sdk-local"
-    sdk_version: Literal["1.0.37"]
+    sdk_version: CursorSdkSelection
     model: NonEmptyStr
     parameters: dict[str, str | bool]
     credential_ref: NonEmptyStr
@@ -161,6 +162,8 @@ class CursorSdkBinding(DomainModel):
     @model_validator(mode="after")
     def storage_matches_version(self) -> CursorSdkBinding:
         if self.schema_version == 1:
+            if self.sdk_version != "1.0.37":
+                raise ValueError("historical SDK binding requires its original version")
             if self.store_backend is not None or self.native_store_layout_version is not None:
                 raise ValueError("historical SDK binding must not include storage fields")
         elif self.store_backend != "sqlite" or self.native_store_layout_version != 1:

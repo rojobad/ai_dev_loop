@@ -351,7 +351,7 @@ def test_exact_source_sdk_config_runs_initial_correction_and_read_only_views(
         "FAKE_CURSOR_SDK_USAGE_JSON",
         json.dumps(
             {
-                "input_tokens": 11,
+                "input_tokens": 14,
                 "output_tokens": 7,
                 "cache_read_tokens": 3,
                 "cache_write_tokens": 0,

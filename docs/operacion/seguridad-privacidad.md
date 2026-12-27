@@ -99,7 +99,7 @@ en YAML, argv o variables de entorno. El producto no crea, copia, rota ni imprim
 la credencial.
 
 La llave se lee solo al abrir el cliente y se pasa en los campos `api_key`
-publicos de `cursor-sdk==1.0.37`. Durante el arranque del bridge, el adapter
+publicos de `cursor-sdk`. Durante el arranque del bridge, el adapter
 retira temporalmente variables de autenticacion Cursor y cualquier variable cuyo
 valor coincida con la llave, y las restaura al retornar; no captura ni persiste el
 environment. Fallos tipados conservan solo codigo, operacion, IDs nativos y

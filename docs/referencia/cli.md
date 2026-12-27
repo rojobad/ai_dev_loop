@@ -1164,7 +1164,10 @@ ambiguedad (0 o N matches legacy) no elige por timestamp; usa `--run-id`.
 ai_dev_loop doctor [--repo PATH] [--output text|json]
 ```
 
-Verifica entorno local y, opcionalmente, configuracion de un repositorio objetivo. Es read-only.
+Verifica el entorno local y, opcionalmente, la configuración de un repositorio.
+Si está instalado el SDK de Cursor, `cursor_sdk_version` informa su versión y
+comprueba el mínimo del paquete sin iniciar el bridge ni leer la credencial.
+`cursor_version` corresponde al ejecutable `agent`. Es una consulta de solo lectura.
 
 ## `config validate`
 

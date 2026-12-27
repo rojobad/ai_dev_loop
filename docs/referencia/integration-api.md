@@ -250,9 +250,15 @@ run contiene scopes `direct` y `recoveryLineage`; el de secuencia usa el linaje
 autoritativo de intentos de fase. Cada scope informa `knownTotalTokens`, cobertura,
 conteos de intentos, desglose provider/rol/etapa y cobertura por categoría normalizada
 y nativa. Un intento inferido sin contador es desconocido, no cero; si todos son
-desconocidos el total conocido es `null`. Cursor usa
-`input + cacheRead + cacheWrite + output`; Codex usa `input + output`, con cache de
-entrada y reasoning como subconjuntos. Un ledger schema 21 o posterior resuelve esos números desde hechos SQLite y
+desconocidos el total conocido es `null`. Para nuevas observaciones, Cursor y
+Codex usan `input + output`. En Cursor tanto la lectura como la escritura de
+caché ya están incluidas en la entrada. La entrada sin caché se calcula como
+`input - cacheRead - cacheWrite`. El razonamiento forma parte de la salida.
+La lectura y publicación de observaciones históricas conservan los contadores
+y totales registrados, incluso cuando la entrada nativa representaba solo
+la parte sin caché.
+
+Un ledger schema 21 o posterior resuelve esos números desde hechos SQLite y
 solo desde las observaciones comprometidas en cada hecho. Una observación
 exigida ausente o ajena es un fallo de integridad, sin filas no referenciadas
 y sin volver a los archivos. Un ledger anterior no se migra al inspeccionarlo

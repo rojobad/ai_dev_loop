@@ -63,7 +63,6 @@ project:
 
 cursor:
   runtime: sdk-local
-  sdk_version: 1.0.37
   model: grok-4.7
   parameters:
     context: 256k

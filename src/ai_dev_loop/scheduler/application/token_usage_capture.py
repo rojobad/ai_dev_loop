@@ -211,7 +211,7 @@ def _reconcile_cursor_usage(
     reasoning = aggregate_reasoning if aggregate_reasoning is not None else cumulative_reasoning
     reconciled = {name: getattr(aggregate[0], name) for name in required}
     reconciled["reasoning_tokens"] = reasoning
-    return normalize_cursor_usage(reconciled), True
+    return normalize_cursor_usage(reconciled, recorded=True), True
 
 
 def _publish_cursor_observation(
@@ -282,14 +282,14 @@ def _publish_cursor_observation(
 
 
 def validated_cursor_totals(
-    cumulative_usages: tuple[object, ...],
+    cumulative_usages: tuple[object, ...], *, recorded: bool = False
 ) -> tuple[list[tuple[ProviderNativeUsage, NormalizedUsage]], bool]:
     """Use identical validation for capture and authenticated metadata replay."""
     invalid_evidence = False
     cumulative: list[tuple[ProviderNativeUsage, NormalizedUsage]] = []
     for usage in cumulative_usages:
         try:
-            cumulative_candidate = normalize_cursor_usage(usage)
+            cumulative_candidate = normalize_cursor_usage(usage, recorded=recorded)
         except ValueError:
             invalid_evidence = True
             continue

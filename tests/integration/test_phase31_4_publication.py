@@ -580,7 +580,7 @@ def test_p01_check_on_schema_23_does_not_migrate(isolated_xdg: Path) -> None:
 
 
 _CURSOR_VECTOR = {
-    "input_tokens": 10,
+    "input_tokens": 17,
     "output_tokens": 6,
     "cache_read_tokens": 4,
     "cache_write_tokens": 3,
@@ -588,7 +588,7 @@ _CURSOR_VECTOR = {
     "reasoning_tokens": 2,
 }
 _CURSOR_UNKNOWN_REASONING = {
-    "input_tokens": 10,
+    "input_tokens": 17,
     "output_tokens": 6,
     "cache_read_tokens": 4,
     "cache_write_tokens": 3,
@@ -717,7 +717,7 @@ def test_f01_mixed_provider_vector_preserves_counters_and_coverage(
     assert report.recovery_lineage.known_total_tokens == 53
     cursor = next(item for item in report.direct.breakdowns if item.provider == "cursor")
     review = next(item for item in report.direct.breakdowns if item.provider == "codex")
-    assert cursor.native_categories["input_tokens"].known_total == 10
+    assert cursor.native_categories["input_tokens"].known_total == 17
     assert cursor.categories["cache_read"].known_total == 4
     assert cursor.categories["cache_write"].known_total == 3
     assert cursor.categories["input_total"].known_total == 17
@@ -746,7 +746,7 @@ def test_f01_mixed_provider_vector_preserves_counters_and_coverage(
         assert parts is not None
         leaves += sum(value for _name, value in parts)
         if contribution.provider == "cursor":
-            assert contribution.native.input_tokens == 10
+            assert contribution.native.input_tokens == 17
             assert contribution.normalized.input_uncached == 10
             assert contribution.normalized.input_total == 17
             assert contribution.normalized.reasoning_output == 2
@@ -3392,7 +3392,7 @@ def _assert_mixed_sqlite_reads(run_id: str, paths: dict[str, Path]) -> None:
     assert report.recovery_lineage.known_total_tokens == 53
     cursor = next(item for item in report.direct.breakdowns if item.provider == "cursor")
     review = next(item for item in report.direct.breakdowns if item.provider == "codex")
-    assert cursor.native_categories["input_tokens"].known_total == 10
+    assert cursor.native_categories["input_tokens"].known_total == 17
     assert cursor.categories["cache_read"].known_total == 4
     assert cursor.categories["cache_write"].known_total == 3
     assert cursor.categories["input_total"].known_total == 17
@@ -3423,7 +3423,7 @@ def _assert_mixed_sqlite_reads(run_id: str, paths: dict[str, Path]) -> None:
         leaves += sum(value for _name, value in parts)
         if contribution.provider == "cursor":
             saw_cursor = True
-            assert contribution.native.input_tokens == 10
+            assert contribution.native.input_tokens == 17
             assert contribution.native.reasoning_tokens == 2
             assert contribution.normalized.input_uncached == 10
             assert contribution.normalized.input_total == 17

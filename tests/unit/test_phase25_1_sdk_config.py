@@ -16,6 +16,7 @@ import pytest
 import yaml
 
 from ai_dev_loop.commands.config_cmd import validate_config
+from ai_dev_loop.commands.doctor import render_doctor
 from ai_dev_loop.config import (
     ConfigOverrides,
     CursorSdkSection,
@@ -125,6 +126,31 @@ def _submit_options(repo: Path, paths: dict[str, Path]) -> SubmitOptions:
 
 def _prompt(repo: Path) -> str:
     return (repo / "docs/plans/prompt_sample-plan.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("version", "ok"), [("1.0.37", False), ("1.7.0", True), ("", None)])
+def test_doctor_reports_optional_sdk_without_launching_it(
+    isolated_xdg: Path, fake_clis: dict[str, Path], version: str, ok: bool | None
+) -> None:
+    with (
+        _reject_cursor_sdk_imports(),
+        patch("ai_dev_loop.commands.doctor.installed_sdk_version", return_value=version),
+    ):
+        checks = json.loads(render_doctor(output="json"))["checks"]
+    selected = [item for item in checks if item["name"] == "cursor_sdk_version"]
+    if ok is None:
+        assert not selected
+    else:
+        assert selected == [{"name": "cursor_sdk_version", "ok": ok, "detail": version}]
+
+
+def test_v2_uses_installed_sdk_when_version_is_omitted(tmp_path: Path) -> None:
+    path = tmp_path / "sdk.yaml"
+    path.write_text(_v2_config().replace("  sdk_version: 1.0.37\n", ""), encoding="utf-8")
+    with _reject_cursor_sdk_imports():
+        cursor = load_project_config(path).cursor
+    assert isinstance(cursor, CursorSdkSection)
+    assert cursor.sdk_version == "installed"
 
 
 def test_v2_selection_is_explicit_canonical_and_preserves_false(tmp_path: Path) -> None:
@@ -265,6 +291,7 @@ def test_cursor_selected_v2_submit_freezes_sqlite_sdk_context_without_importing_
         state, _, _ = service.store.load_validated_snapshot(conn, result.run_id)
     assert state.context.schema_version == 9
     assert state.context.cursor.runtime == "sdk-local"  # type: ignore[union-attr]
+    assert state.context.cursor.sdk_version == "installed"  # type: ignore[union-attr]
     assert state.context.cursor.store_backend == "sqlite"  # type: ignore[union-attr]
     assert (service.artifacts.run_root(result.run_id) / "effective-config.yaml").is_file()
     assert {

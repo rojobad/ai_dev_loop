@@ -732,7 +732,7 @@ def test_h01_h02_sdk_publisher_and_cli_candidate(
         "FAKE_CURSOR_SDK_USAGE_JSON",
         json.dumps(
             {
-                "input_tokens": 4820,
+                "input_tokens": 7380,
                 "output_tokens": 139,
                 "cache_read_tokens": 2560,
                 "cache_write_tokens": 0,
@@ -1287,7 +1287,7 @@ def test_f07_cli_counter_change_invalidates_fingerprint_without_total_change(
         "FAKE_CURSOR_SDK_USAGE_JSON",
         json.dumps(
             {
-                "input_tokens": 4820,
+                "input_tokens": 7380,
                 "output_tokens": 139,
                 "cache_read_tokens": 2560,
                 "cache_write_tokens": 0,

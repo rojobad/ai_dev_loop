@@ -112,7 +112,6 @@ def test_public_client_timeout_view_keeps_admin_rpcs_short_and_send_on_the_deadl
     client.with_options = record  # type: ignore[method-assign]
     adapter = CursorSdkAdapter(
         CursorSdkClientConfig(
-            sdk_version="1.0.37",
             workspace=tmp_path,
             state_root=tmp_path / "state",
             store_root=tmp_path / "store",
@@ -236,6 +235,7 @@ def test_frozen_deadline_interrupts_resume_send_and_stream(
     else:
         adapter.before_stream = block
     monkeypatch.setattr(cursor_runner, "_sdk_adapter", lambda binding: adapter)
+    monkeypatch.setattr(cursor_runner, "installed_sdk_version", lambda: "1.7.0")
     started = time.monotonic()
     exit_code = cursor_runner.main(
         _runner_argv(
@@ -252,6 +252,7 @@ def test_frozen_deadline_interrupts_resume_send_and_stream(
     run_root = run_artifact_root(artifact_root, run_id)
     stdout = json.loads((run_root / attempt_stdout_rel(attempt_id)).read_text())
     stderr = (run_root / attempt_stderr_rel(attempt_id)).read_text(encoding="utf-8")
+    assert stdout["installed_sdk_version"] == "1.7.0"
     assert "stall" not in stderr and "implement exactly" not in stderr
     assert "sdk_wait stage=" in stderr
     if operation == "resume":
@@ -779,7 +780,6 @@ def _http_adapter(
     client._allow_api_key_env_fallback = True
     adapter = CursorSdkAdapter(
         CursorSdkClientConfig(
-            sdk_version="1.0.37",
             workspace=tmp_path,
             state_root=tmp_path / "state",
             store_root=tmp_path / "store",

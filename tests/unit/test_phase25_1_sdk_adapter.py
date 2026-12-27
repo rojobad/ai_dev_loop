@@ -77,6 +77,10 @@ class AgentBusyError(FakeSdkError):
     pass
 
 
+class FeatureUnavailableError(FakeSdkError):
+    pass
+
+
 class InternalServerError(FakeSdkError):
     pass
 
@@ -289,7 +293,7 @@ def _fake_sdk(client: FakeClient) -> SimpleNamespace:
     FakeCursorClient.launch_calls = []
     FakeCursorClient.launch_environments = []
     return SimpleNamespace(
-        __version__="1.0.37",
+        __version__="1.7.0",
         CursorClient=FakeCursorClient,
         LocalAgentOptions=LocalAgentOptions,
         LocalAgentStoreConfig=LocalAgentStoreConfig,
@@ -306,6 +310,7 @@ def _fake_sdk(client: FakeClient) -> SimpleNamespace:
             AgentNotFoundError=AgentNotFoundError,
             NotFoundError=NotFoundError,
             AgentBusyError=AgentBusyError,
+            FeatureUnavailableError=FeatureUnavailableError,
             InternalServerError=InternalServerError,
             BadRequestError=BadRequestError,
             ConfigurationError=ConfigurationError,
@@ -360,6 +365,42 @@ def _adapter(
     )
     sdk = _fake_sdk(client)
     return CursorSdkAdapter(config, repository_root=git_repo, sdk_loader=lambda: sdk)
+
+
+@pytest.mark.parametrize("version", ["1.1.0", "1.7.0", "2.0.0"])
+def test_sdk_does_not_require_an_exact_release(version: str) -> None:
+    assert cursor_sdk_adapter.supported_sdk_version(version)
+
+
+@pytest.mark.parametrize("version", ["", "invalid", "1.0.37", "1.1.0rc1"])
+def test_unsupported_sdk_fails_before_credentials_or_launch(
+    git_repo: Path, isolated_xdg: Path, version: str
+) -> None:
+    del isolated_xdg
+    sdk = _fake_sdk(FakeClient())
+    sdk.__version__ = version
+    config = build_cursor_sdk_client_config(
+        _selection(),
+        workspace=git_repo,
+        repository_root=git_repo,
+        conversation_owner_identity="old-version",
+    )
+    adapter = CursorSdkAdapter(config, repository_root=git_repo, sdk_loader=lambda: sdk)
+    failure = adapter.open().failure
+    assert failure is not None and failure.code is CursorSdkErrorCode.VERSION_MISMATCH
+    assert FakeCursorClient.launch_calls == []
+
+
+def test_incompatible_protocol_closes_bridge_before_create(
+    git_repo: Path, isolated_xdg: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = FakeClient()
+    monkeypatch.setattr(
+        client, "get_version", lambda: {"bridgeVersion": "2", "protocolVersion": "sdk.v2"}
+    )
+    failure = _adapter(git_repo, isolated_xdg, client).open().failure
+    assert failure is not None and failure.code is CursorSdkErrorCode.INVALID_RESPONSE
+    assert client.closed and not client.create_calls
 
 
 def test_credential_and_store_paths_are_private_confined_and_distinct(
@@ -524,6 +565,7 @@ def test_adapter_passes_exact_public_options_without_key_in_bridge_environment(
     monkeypatch.setenv("UNRELATED_SECRET_COPY", SECRET)
     opened = adapter.open()
     assert opened.value is not None
+    assert opened.value.sdk_version == "1.7.0"
     assert opened.value.bridge_version == "1.0.0"
     launch = FakeCursorClient.launch_calls[0]
     assert launch["timeout"] == 30
@@ -656,7 +698,7 @@ def test_missing_native_bridge_prerequisite_fails_open_before_launch_or_send(
         entrypoint.parent.mkdir(parents=True)
         entrypoint.write_text("// isolated test bridge\n", encoding="utf-8")
     distribution = SimpleNamespace(
-        version=cursor_sdk_adapter.CURSOR_SDK_VERSION,
+        version="1.7.0",
         locate_file=lambda relative: distribution_root / str(relative),
     )
     monkeypatch.setattr(
@@ -833,6 +875,7 @@ def test_active_credential_is_removed_from_bridge_launch_failure_metadata(
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
+        (FeatureUnavailableError("unavailable"), CursorSdkErrorCode.FEATURE_UNAVAILABLE),
         (AuthenticationError("bad key"), CursorSdkErrorCode.AUTHENTICATION_FAILED),
         (
             RateLimitError(

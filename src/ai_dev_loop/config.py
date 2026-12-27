@@ -28,7 +28,9 @@ from ai_dev_loop.paths import global_config_path, project_config_filename
 PROJECT_SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 CURSOR_OUTPUT_FORMATS = frozenset({"stream-json", "json", "text"})
 CURSOR_SANDBOX_VALUES = frozenset({"enabled", "disabled"})
-CURSOR_SDK_VERSION = "1.0.37"
+# Old YAML and frozen records carried the only previously supported release.
+# This field describes the selection at submission, never an installation request.
+CursorSdkSelection: TypeAlias = Literal["installed", "1.0.37"]
 CURSOR_CREDENTIAL_REF_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 CODEX_SANDBOX_VALUES = frozenset({"read-only", "workspace-write", "danger-full-access"})
 CODEX_REVIEW_REASONING_EFFORTS = frozenset(
@@ -123,7 +125,7 @@ class CursorSdkSection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     runtime: Literal["sdk-local"]
-    sdk_version: Literal["1.0.37"]
+    sdk_version: CursorSdkSelection = "installed"
     model: StrictStr
     parameters: dict[str, SdkParameterValue]
     credential_ref: StrictStr
@@ -183,7 +185,7 @@ class CursorSdkSection(BaseModel):
         return value
 
     def wire_parameters(self) -> tuple[tuple[str, str], ...]:
-        """Return the pinned SDK wire form without truthiness coercion."""
+        """Return the SDK wire form without truthiness coercion."""
 
         return tuple(
             (key, str(value).lower() if isinstance(value, bool) else value)

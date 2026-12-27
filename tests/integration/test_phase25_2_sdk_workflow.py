@@ -163,7 +163,6 @@ def _configure_v2(repo: Path) -> None:
         "project": {"name": "fixture-project"},
         "cursor": {
             "runtime": "sdk-local",
-            "sdk_version": "1.0.37",
             "model": "grok-4.7",
             "parameters": {
                 "context": "256k",
@@ -214,7 +213,7 @@ def _install_fake_sdk(root: Path) -> None:
             import time
             from pathlib import Path
             from types import SimpleNamespace
-            __version__ = "1.0.37"
+            __version__ = "1.7.0"
 
             class RateLimitError(Exception):
                 def __init__(self):
@@ -585,7 +584,7 @@ def _install_fake_sdk(root: Path) -> None:
             class Client:
                 def __init__(self, workspace): self.workspace = workspace; self.models = Models()
                 def ping(self): return "pong"
-                def get_version(self): return {"bridgeVersion": "fake", "protocolVersion": "v1"}
+                def get_version(self): return {"bridgeVersion": "fake", "protocolVersion": "sdk.v1"}
                 def me(self, api_key=None):
                     if (
                         os.environ.get("FAKE_CURSOR_SDK_TURN_PREFLIGHT_FAILURE") == "1"
@@ -718,10 +717,10 @@ def _install_fake_sdk(root: Path) -> None:
         ).lstrip(),
         encoding="utf-8",
     )
-    dist = root / "cursor_sdk-1.0.37.dist-info"
+    dist = root / "cursor_sdk-1.7.0.dist-info"
     dist.mkdir()
     (dist / "METADATA").write_text(
-        "Metadata-Version: 2.1\nName: cursor-sdk\nVersion: 1.0.37\n", encoding="utf-8"
+        "Metadata-Version: 2.1\nName: cursor-sdk\nVersion: 1.7.0\n", encoding="utf-8"
     )
     bridge_root = root / "cursor_sdk/_vendor/bridge"
     node = bridge_root / "bin/node"
@@ -868,6 +867,8 @@ def test_sdk_initial_and_correction_reach_acceptance_with_durable_exact_identity
             "SELECT COUNT(*) FROM scheduler_attempts WHERE run_id=?", (run_id,)
         ).fetchone()[0]
     assert sdk_turns == 2
+    stdout = run_root / "attempts" / sdk_attempt_id / "stdout.txt"
+    assert json.loads(stdout.read_text())["installed_sdk_version"] == "1.7.0"
     for _ in range(3):
         tick.run_once()
     with store.begin_read() as conn:

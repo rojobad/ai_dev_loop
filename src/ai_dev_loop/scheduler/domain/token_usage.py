@@ -193,7 +193,9 @@ def _native_usage(raw: object) -> ProviderNativeUsage:
     return ProviderNativeUsage.model_validate(supported)
 
 
-def normalize_cursor_usage(raw: object) -> tuple[ProviderNativeUsage, NormalizedUsage]:
+def normalize_cursor_usage(
+    raw: object, *, recorded: bool = False
+) -> tuple[ProviderNativeUsage, NormalizedUsage]:
     if isinstance(raw, dict) and raw.get("rejected") is True:
         raise ValueError("Cursor usage evidence was rejected")
     native = _native_usage(raw)
@@ -211,19 +213,19 @@ def normalize_cursor_usage(raw: object) -> tuple[ProviderNativeUsage, Normalized
     assert native.cache_read_tokens is not None
     assert native.cache_write_tokens is not None
     assert native.total_tokens is not None
-    expected = (
-        native.input_tokens
-        + native.output_tokens
-        + native.cache_read_tokens
-        + native.cache_write_tokens
-    )
-    if native.total_tokens != expected:
+    # Keep published totals immutable. Earlier records used the uncached field
+    # for native input. Live SDK readings must always report inclusive input.
+    input_total = native.total_tokens - native.output_tokens
+    uncached = input_total - native.cache_read_tokens - native.cache_write_tokens
+    if native.input_tokens != input_total and not (recorded and native.input_tokens == uncached):
         raise ValueError("Cursor total_tokens contradicts provider categories")
+    if uncached < 0:
+        raise ValueError("Cursor cached input exceeds input_tokens")
     if native.reasoning_tokens is not None and native.reasoning_tokens > native.output_tokens:
         raise ValueError("Cursor reasoning_tokens exceeds output_tokens")
     return native, NormalizedUsage(
-        input_total=native.input_tokens + native.cache_read_tokens + native.cache_write_tokens,
-        input_uncached=native.input_tokens,
+        input_total=input_total,
+        input_uncached=uncached,
         cache_read=native.cache_read_tokens,
         cache_write=native.cache_write_tokens,
         output_total=native.output_tokens,
@@ -310,9 +312,9 @@ class CursorEventBatch:
     invalid: bool = False
     conflict: bool = False
 
-    def add(self, offset: str, raw: object) -> None:
+    def add(self, offset: str, raw: object, *, recorded: bool = False) -> None:
         try:
-            native, _ = normalize_cursor_usage(raw)
+            native, _ = normalize_cursor_usage(raw, recorded=recorded)
         except ValueError:
             self.invalid = True
             self.conflict |= offset in self.parts or offset in self.rejected
@@ -373,7 +375,7 @@ def cursor_event_union(
     ):
         values = [getattr(item, name) for item in parts.values()]
         totals[name] = None if None in values else sum(values)
-    native, normalized = normalize_cursor_usage(totals)
+    native, normalized = normalize_cursor_usage(totals, recorded=True)
     return parts, native, normalized
 
 
@@ -414,5 +416,5 @@ def confirm_cursor_usage(
             raise ValueError("conflicting Cursor cumulative counters")
         if current.total_tokens == prefix.total_tokens and current.reasoning_tokens is None:
             current = current.model_copy(update={"reasoning_tokens": prefix.reasoning_tokens})
-    native, normalized = normalize_cursor_usage(current.model_dump())
+    native, normalized = normalize_cursor_usage(current.model_dump(), recorded=True)
     return union, native, normalized

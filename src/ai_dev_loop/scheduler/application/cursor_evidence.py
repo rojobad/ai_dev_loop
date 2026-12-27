@@ -282,7 +282,9 @@ def verify_pre_execution_cursor_guards(
             or evidence.get("sdk_review_recovery_source_run_id")
         ):
             raise CursorEvidenceError("Cursor SDK inherited conversation lacks recovery authority")
-        if str(evidence.get("sdk_version", "")) != "1.0.37":
+        if evidence.get("sdk_version") != "1.0.37" and not (
+            evidence_schema == 3 and evidence.get("sdk_version") == "installed"
+        ):
             raise CursorEvidenceError("Cursor SDK invocation version is not frozen")
         if str(evidence.get("sdk_tool_policy", "")) != "scheduler-owned-no-shell":
             raise CursorEvidenceError("Cursor SDK tool policy is not frozen")

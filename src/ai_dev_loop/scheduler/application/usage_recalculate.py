@@ -3278,7 +3278,7 @@ def _publication_counters(
     if item.provider == "cursor" and item.observation_native is not None:
         try:
             native, normalized = normalize_cursor_usage(
-                item.observation_native.model_dump(mode="json")
+                item.observation_native.model_dump(mode="json"), recorded=True
             )
         except ValueError:
             return None, None

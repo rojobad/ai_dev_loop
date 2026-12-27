@@ -104,7 +104,6 @@ project:
 
 cursor:
   runtime: sdk-local
-  sdk_version: 1.0.37
   model: grok-4.7
   parameters:
     context: 256k
@@ -131,10 +130,16 @@ prompt:
   filename_template: prompt_{plan_stem}.txt
 ```
 
-Todos los campos de `cursor` son obligatorios y `extra: forbid` tambien aplica a
-esta seccion. El runtime es exactamente `sdk-local` y la version esta fijada a
-`cursor-sdk==1.0.37`; otra version falla en validacion o al abrir el adapter. El
-modelo es un string no vacio. `parameters` es un mapping no vacio, ordenado de
+Los campos de `cursor` del ejemplo son obligatorios. El runtime es `sdk-local`.
+Omite `sdk_version` en proyectos nuevos. Los YAML anteriores que declaran
+`sdk_version: 1.0.37` siguen siendo válidos. Cada nueva ejecución y cada fase
+nueva guardan `installed` en el binding. El worker usa el paquete instalado,
+comprueba el mínimo y el protocolo `sdk.v1` antes de crear o reanudar el agente
+y registra `installed_sdk_version` en su resultado. Los registros congelados
+conservan sus valores originales. No se instala ni actualiza el SDK al ejecutar
+un turno. Se rechazan los campos desconocidos.
+
+El modelo es un string no vacio. `parameters` es un mapping no vacio, ordenado de
 forma canonica: `fast` es un boolean estricto, `context` y `reasoning_effort` son
 strings no vacios, y los demas parametros solo pueden ser strings no vacios o
 booleanos estrictos. No hay coercion entre `false` y `"false"`. Las fuentes
@@ -202,9 +207,9 @@ v1 conservan sus resultados anteriores. El límite de diez segundos cubre las
 lecturas, la cancelación, la confirmación y la barrera previa a enviar; no
 acorta un envío ya autorizado, que sigue el deadline congelado del turno.
 
-El wheel publica el extra opcional `cursor-sdk` con pin exacto a 1.0.37. La
-instalacion base no importa ni instala ese package y conserva lectores históricos
-y ejecución Codex-only. El desarrollo no autoriza hot-install de este checkout en un
+El extra opcional `cursor-sdk` requiere `cursor-sdk>=1.1.0`. La versión de
+`uv.lock` hace reproducible el entorno de desarrollo. La instalación base
+permite consultas históricas y ejecución Codex sin instalar el SDK. El desarrollo no autoriza hot-install de este checkout en un
 scheduler estable; la instalación o actualización sigue siendo una acción
 separada del operador.
 

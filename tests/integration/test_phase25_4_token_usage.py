@@ -295,7 +295,7 @@ def test_u01_real_cursor_sdk_terminal_usage_is_published_once(
         "FAKE_CURSOR_SDK_USAGE_JSON",
         json.dumps(
             {
-                "input_tokens": 4820,
+                "input_tokens": 7380,
                 "output_tokens": 139,
                 "cache_read_tokens": 2560,
                 "cache_write_tokens": 0,
@@ -560,7 +560,7 @@ def test_f05_stream_usage_survives_interruption_and_reconciliation_once(
 ) -> None:
     del fake_clis
     usage = {
-        "input_tokens": 4820,
+        "input_tokens": 7380,
         "output_tokens": 139,
         "cache_read_tokens": 2560,
         "cache_write_tokens": 0,

@@ -1160,7 +1160,7 @@ def test_failed_worker_without_result_stops_owned_descendants_before_native_repl
     monkeypatch.setenv("FAKE_CURSOR_SDK_SEND_COUNTER", str(send_counter))
     monkeypatch.setenv("FAKE_CODEX_REVIEW_SEQUENCE", "no_findings")
     usage = {
-        "input_tokens": 4820,
+        "input_tokens": 7380,
         "output_tokens": 139,
         "cache_read_tokens": 2560,
         "cache_write_tokens": 0,
