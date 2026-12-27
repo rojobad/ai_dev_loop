@@ -151,7 +151,9 @@ def _codex_115() -> UsageObservationV1:
     )
 
 
-def _cursor_amount(attempt_id: str, total: int, *, role: str = "implementer", stage: str = "initial") -> UsageObservationV1:
+def _cursor_amount(
+    attempt_id: str, total: int, *, role: str = "implementer", stage: str = "initial"
+) -> UsageObservationV1:
     return _observation(
         provider="cursor",
         role=role,
@@ -323,8 +325,12 @@ _DIRECT = {
     CURRENT_RUN_ID: (_COHORT[1],),
 }
 _COHORT_TOTAL = aggregate_token_usage(_COHORT, unattributed_attempts=0).known_total_tokens
-_OLDER_TOTAL = aggregate_token_usage(_DIRECT[OLDER_RUN_ID], unattributed_attempts=0).known_total_tokens
-_CURRENT_TOTAL = aggregate_token_usage(_DIRECT[CURRENT_RUN_ID], unattributed_attempts=0).known_total_tokens
+_OLDER_TOTAL = aggregate_token_usage(
+    _DIRECT[OLDER_RUN_ID], unattributed_attempts=0
+).known_total_tokens
+_CURRENT_TOTAL = aggregate_token_usage(
+    _DIRECT[CURRENT_RUN_ID], unattributed_attempts=0
+).known_total_tokens
 if (_COHORT_TOTAL, _OLDER_TOTAL, _CURRENT_TOTAL) != (363, 140, 115):
     raise RuntimeError("fixture token catalog does not match the Phase 29.1 literals")
 
@@ -363,7 +369,9 @@ _WIDE_TOTALS = {
     for run_id, attempts in _WIDE.items()
 }
 if _WIDE_TOTALS != {OLDER_RUN_ID: 120, CURRENT_RUN_ID: 20}:
-    raise RuntimeError("wide direct token fixture does not have a 12-model run and a one-model replacement")
+    raise RuntimeError(
+        "wide direct token fixture does not have a 12-model run and a one-model replacement"
+    )
 
 
 def overlay_token_usage(
@@ -381,9 +389,7 @@ def overlay_token_usage(
         if real.selected_run is None:
             return real
         attempts = (
-            _WIDE.get(real.selected_run.run_id)
-            if wide
-            else _DIRECT.get(real.selected_run.run_id)
+            _WIDE.get(real.selected_run.run_id) if wide else _DIRECT.get(real.selected_run.run_id)
         )
         if attempts is None:
             return real
