@@ -15,6 +15,14 @@ from ai_dev_loop.scheduler.infrastructure.paths import (
 from ai_dev_loop.scheduler.infrastructure.protected_artifacts import ProtectedArtifactError
 
 
+class ArtifactHashMismatch(ProtectedArtifactError):
+    """Report the digest of the checked bytes without exposing their contents."""
+
+    def __init__(self, actual_sha256: str) -> None:
+        super().__init__("artifact hash mismatch")
+        self.actual_sha256 = actual_sha256
+
+
 class ReadOnlyProtectedArtifactStore:
     """Hash-verified artifact reads without creating artifact directories."""
 
@@ -48,12 +56,13 @@ class ReadOnlyProtectedArtifactStore:
                 raise ProtectedArtifactError("artifact has unsafe permissions")
         if max_bytes is not None and path.stat().st_size > max_bytes:
             raise ProtectedArtifactError("artifact exceeds size limit")
-        data = path.read_bytes()
+        with path.open("rb") as stream:
+            data = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
         if max_bytes is not None and len(data) > max_bytes:
             raise ProtectedArtifactError("artifact exceeds size limit")
         digest = hashlib.sha256(data).hexdigest()
         if digest != expected_sha256:
-            raise ProtectedArtifactError("artifact hash mismatch")
+            raise ArtifactHashMismatch(digest)
         return data
 
     def list_run_relative_files(self, run_id: str) -> frozenset[str]:

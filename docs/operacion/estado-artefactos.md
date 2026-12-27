@@ -74,6 +74,66 @@ $XDG_STATE_HOME/ai_dev_loop/
   preparación de `--check` usan solo los `observation_ids` del hecho y fallan
   si falta una fila exigida, no pertenece a ese hecho o su contador no
   coincide. Esa comprobación no repara filas ni abre artefactos.
+- `scheduler usage-recalculate --all --check` lee el ledger y los artefactos
+  protegidos sin migrar ni escribir. No crea tablas de trabajo, no cambia
+  `user_version` y no altera hechos, observaciones ni revisiones. El recibo
+  explica por intento la clasificación, la cifra original, el acumulado
+  observado, la corregida conocida, las exclusiones, los diagnósticos y
+  la evidencia que falta. El original histórico no se colapsa al último
+  extremo observado cuando el alcance corregido no se puede acreditar.
+  Autentica el digest, el objeto de estado y la identidad del
+  checkpoint del run antes de atribuir proyecto o secuencia, y comprueba
+  bindings, fences y digest de envelope o ledger de los hechos
+  comprometidos y de cada observación, incluidas las de reconciliación,
+  también en esquema 22. El publisher del hecho debe coincidir con la
+  procedencia, el origen de importación y la observación seleccionada.
+  El despacho lógico y la procedencia de origen de esa observación,
+  Cursor o Codex, deben coincidir con las columnas SQLite y con la
+  pareja autorizada de ruta y digest del hecho.
+  El original histórico suma las observaciones almacenadas aunque el
+  alcance reconstruido sea de sesión. Un terminal autenticado compatible
+  prevalece sobre un prefijo de evento; un conflicto Cursor conserva los
+  aportes de evento independientes ya verificados. Si falta el envelope
+  de finalización, se reconstruye el journal fijado por la intención de
+  reconciliación. Los diagnósticos autenticados de conflicto o
+  invalidación se aplican antes de una publicación posterior. Un journal
+  de origen ausente conserva un Cursor ya verificado; bytes alterados
+  del journal o de la observación fijada entran en conflicto aunque
+  falten los hechos. La ausencia de metadata o de la observación
+  directa no omite el journal presente. Un journal ausente en un
+  publisher de reconciliación no omite la metadata fijada por la
+  observación del publisher. Un exceso de tamaño de esa evidencia
+  presente deja el inventario incompleto. Un mapping `cursor_events` presente vacío o `null`
+  que contradice offsets no vacíos entra en conflicto; la omisión
+  histórica sigue admitida. Un total acumulado válido prevalece sobre
+  un prefijo de evento aunque la captura esté incompleta. Una
+  obligación pendiente de reconciliación conserva el original de la
+  observación directa retenida. Metadata de diagnóstico fijada y
+  alterada entra en conflicto. Si solo falta la revisión posterior,
+  permanece el prefijo anterior verificado únicamente cuando esa
+  observación coincide con el digest de su publicación autorizada.
+  Una primera observación fijada alterada entra en conflicto. Si la
+  revisión posterior está autenticada y falta la prueba anterior, se
+  conserva el aporte posterior sin usar bytes anteriores no
+  verificados. Los archivos de observación se inspeccionan contenidos,
+  sin symlink, como archivo regular, con permisos de usuario y el
+  límite de 32 KiB, también si falta la metadata o el journal de
+  origen. Un hold de preparación o una interrupción previa al envío
+  autenticados quedan `not_applicable`. El journal se autentica
+  contenido, sin seguir un symlink y dentro del límite de lectura.
+  Un error de
+  permiso o de E/S al localizar el journal deja el inventario
+  incompleto. Un ledger anterior a 21 se inventaría sin crear las
+  tablas de estadísticas. El prerrequisito es una base ya
+  checkpointed: si `engine.sqlite3-wal` existe y no está vacío, la
+  consulta se detiene sin abrir el ledger ni crear `-shm`. La URI
+  inmutable escapa la ruta absoluta del archivo para que `#`, `?` o
+  `%` literales no cambien el destino. El guardia WAL y la conexión
+  resuelven el mismo archivo físico, también cuando `engine.sqlite3`
+  es un enlace. Un WAL pendiente no se ignora, aunque el sidecar ya
+  exista. Un error técnico posterior, incluido un publisher oversized
+  o un journal que supera el límite, deja el inventario incompleto.
+  La publicación de una revisión nueva queda fuera de esta consulta.
 - El esquema 23 registra en `scheduler_codex_usage_legacy` los intentos de
   Codex anteriores a la migración, sin modificar hechos ni observaciones v1.
   La migración recoge las identidades completas disponibles en el estado

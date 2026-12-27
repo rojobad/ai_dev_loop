@@ -372,6 +372,8 @@ ai_dev_loop scheduler usage <run-id> [--output text|json]
 ai_dev_loop scheduler usage-backfill (--all | --run-id ID | --project-name NAME)
     (--check | --apply) [--batch-size N] [--max-attempts N] [--resume JOB_ID]
     [--output text|json]
+ai_dev_loop scheduler usage-recalculate --all --check
+    [--batch-size N] [--offset N] [--max-attempts N] [--output text|json]
 ai_dev_loop scheduler list [--output text|json]
 ai_dev_loop scheduler abort <run-id> [--output text|json]
 ai_dev_loop scheduler history <run-id> [--limit N] [--order oldest|newest] [--output text|json]
@@ -551,6 +553,154 @@ preparación. Una historia materializada puede seguir teniendo cobertura
 hacer esa importación y un respaldo posterior de un solo archivo está en
 [Respaldo de estadísticas SQLite](../operacion/respaldo-estadisticas-sqlite.md).
 Documentarlo no autoriza ejecutarlo sobre el ledger de producción.
+
+`scheduler usage-recalculate --all --check` es una vista previa de solo
+lectura, distinta del backfill. Inventaría proyectos, runs, linajes,
+secuencias, intentos y publishers del ledger existente y propone, por
+intento, qué cifra se puede corregir, qué evidencia falta y qué importes
+deben permanecer separados. `--check` no migra, no escribe, no crea
+directorios y no abre el SDK. No hay `--apply`, `--resume` ni reversión
+en esta superficie. `usage-backfill --check` sigue sin consultar fuentes
+para hechos ya comprometidos.
+
+La vista previa usa primero los hechos SQLite autenticados. Un JSONL de
+Codex o un resultado de Cursor solo completa límites cuando el digest de
+origen autorizado y el formato están acreditados. El JSONL histórico de
+Codex sin digest y el resultado Cursor CLI con `inputTokens`,
+`outputTokens`, `cacheReadTokens` y `cacheWriteTokens` quedan como
+candidatos sin verificar, fuera del total corregido. Un resultado CLI
+sin `events_sha256` conserva esa clasificación de candidato y no recibe
+diagnósticos de recuperación SDK. No se aplica por analogía la fórmula
+del SDK. Una fuente ausente no invalida un aporte ya verificado. Un
+digest distinto, un symlink o una ruta no contenida es un conflicto de
+integridad. Los acumulados históricos de Codex no se copian al total
+corregido solo porque el hecho v1 figure completo. El original histórico
+suma las observaciones almacenadas y permanece separado del extremo
+observado, de la contribución corregida y de las exclusiones. La cadena
+causal incluye huecos, fallos y sucesores; un intervalo ambiguo queda
+excluido y la resta se reanuda en el siguiente extremo cierto. Las
+reclamaciones de origen se leen de las identidades autenticadas y de los
+checkpoints SQLite, aunque falten los artefactos del run anterior. Un
+bootstrap posterior que reutiliza esa sesión no se cuenta desde cero.
+Si un predecesor legado se reconstruye después, la vista previa
+reevalúa el sucesor seleccionado, reconstruye diagnósticos y
+exclusiones, y no reescribe la revisión almacenada. El replay histórico
+de Codex honra identidad de hilo, alcance declarado, huecos negativos
+de rollout y el intervalo autenticado solo de rollout. Un alcance mixto
+o no verificado, o un error de contador que descalifica, no se limpia
+con el rollout almacenado. El extremo fusionado de stdout y rollout,
+incluidos los contadores opcionales, queda para los deltas posteriores.
+Cursor exige identidad nativa acreditada, el digest del artefacto de
+observación y la unión de eventos autenticados antes de elegir un
+aporte. Los flags de rechazo de captura, los totales terminales
+validados, las partes de evento y la compatibilidad de razonamiento se
+aplican antes de aceptar metadata sanitizada. Un terminal autenticado compatible de 20 prevalece sobre un prefijo
+de evento 12. Un terminal rechazado o inválido no impide extender
+con offsets de evento disjuntos ya verificados. Un conflicto de Cursor
+conserva los aportes de evento verificados de forma independiente, tanto
+en la reconstrucción directa como en la de reconciliación: 20 cuando la
+unión independiente sigue acreditada, y 12 cuando solo el primer offset
+permanece cierto. Una evidencia incompleta del primer publisher queda
+parcial con `invalid_cursor_usage_evidence`, aunque falten los hechos
+Cursor. Si la cancelación deja al origen sin envelope de finalización,
+la vista previa reconstruye el journal fijado por la intención de
+reconciliación, también cuando el worker ya publicó un total terminal.
+Un aborto sin hechos con terminal 8 conserva 12 en conflicto; un
+checkpoint contradictorio no inventa 20. Un checkpoint autenticado
+como único aporte no se clasifica `cursor_identity_mismatch`. Los
+`usage_diagnostics` autenticados, incluidos los registros solo de
+conflicto o solo de invalidación, se aplican antes de aceptar una
+publicación posterior. Un aborto posterior no promociona 20 sobre un
+conflicto ya establecido. Una observación comprometida ya representa la unión; el replay
+se compara contra esa unión completa y las revisiones posteriores
+compatibles no generan un conflicto falso. Un objeto `usage` inline no
+sustituye contadores autenticados contradictorios. El publisher de un
+hecho Cursor debe coincidir con la procedencia, el origen de
+importación y la observación seleccionada; sustituir otro publisher
+elegible, o un publisher ajeno del mismo run, entra en conflicto. La
+observación seleccionada, Cursor o Codex, autentica el despacho
+lógico, la procedencia de origen disponible y la pareja autorizada
+de ruta y digest del hecho; un despacho, una ruta, un digest o un
+orden de digest contradictorio entra en conflicto aunque falten los
+artefactos. Una observación opcional ausente, o solo el journal
+ausente, tampoco en un publisher de reconciliación, no invalida un
+aporte SQLite ya verificado. Un journal ausente no omite la
+inspección de la observación directa ni de la revisión fijada del
+publisher. La ausencia de metadata o de la observación directa
+tampoco omite la autenticación del journal presente. En un
+publisher de reconciliación, un journal ausente no omite la
+metadata fijada por la observación del publisher. Bytes presentes
+de la observación fijada que no coinciden
+con el digest autorizado entran en conflicto, con o sin hechos; no
+se tratan como ausencia. Un journal o una metadata presente con
+bytes alterados entra en conflicto aunque falten los hechos Cursor
+o falte la fuente hermana. La huella de entrada distingue por fuente
+el digest esperado, la disponibilidad y el digest de los bytes leídos.
+La huella de propuesta incluye la de entrada. Ambas cambian aunque
+la clasificación y los importes se mantengan. Antes de leer el journal
+o la metadata, incluso para calcular huellas, se comprueban contención,
+permisos y tamaño. Un enlace simbólico en el archivo o en sus directorios
+padre, o una ruta no contenida, entra en conflicto. Un exceso de
+tamaño, un padre inaccesible u otro error de lectura deja el
+inventario incompleto. Solo la ausencia genuina sigue el tratamiento
+de fuente ausente. Cambiar los bytes de la observación directa entra
+en conflicto. `provenance_json.cursor_events` presente debe coincidir
+con `source_event_offsets` y el agregado seleccionado; un mapping
+vacío o `null` con offsets no vacíos entra en conflicto y la huella
+de entrada incluye esa evidencia de evento. La omisión histórica del
+miembro sigue admitida. Un total acumulado válido de 20 prevalece
+sobre un prefijo de evento 12 aunque la captura esté incompleta o un
+candidato hermano haya sido rechazado; el recibo queda parcial con
+`invalid_cursor_usage_evidence` cuando aplica. Una obligación
+pendiente de reconciliación autentica el publisher outstanding por
+separado de la observación directa retenida y conserva el original
+con `fit_to_publish=false`. Un registro solo de diagnóstico que fija
+`usage_conflict_metadata_sha256` o `usage_invalid_metadata_sha256`
+exige esos bytes de metadata; alterarlos entra en conflicto con o
+sin hechos. Si falta solo la revisión posterior y permanece la
+observación anterior auténtica, se conserva el prefijo verificado
+sin un conflicto falso, y solo si esa observación anterior coincide
+con el digest de su propia publicación autorizada. Una primera
+observación fijada alterada entra en conflicto. Si la revisión
+posterior está autenticada y la prueba anterior no está disponible,
+se conserva el 20 posterior sin admitir bytes anteriores no
+verificados. Los archivos de observación se leen contenidos, sin
+symlink, como archivo regular, con permisos de usuario y dentro de
+32 KiB, también cuando falta la metadata, falta el journal de origen
+o se recupera una publicación interrumpida; un permiso inseguro
+impide publicar y un exceso de tamaño deja el inventario incompleto.
+La apertura inmutable escapa la ruta absoluta
+del ledger antes de añadir `mode=ro` e `immutable=1`. El guardia WAL
+resuelve el mismo archivo físico que la conexión, también si
+`engine.sqlite3` es un enlace. Un bloqueo de preparación
+autenticado o una interrupción previa al envío confirmada queda
+`not_applicable`; un envío ambiguo permanece `unknown`. El
+checkpoint del run se autentica por digest, objeto de estado e
+identidad `run_id` antes de atribuir proyecto o secuencia. Los
+bindings, fences y digest de envelope o ledger de un hecho y de
+cada observación, incluidas las publicadas por
+reconciliación, deben coincidir con la evidencia de origen aceptada,
+también en esquema 22. Las reclamaciones de origen Codex se cargan solo
+para las sesiones del inventario visitado, y un reclamante anterior de
+otro linaje sigue invalidando el origen aunque su intento quede fuera
+del límite. Un bootstrap Codex sin sesión solo se acepta
+como `codex_no_session_quota` con la prueba autenticada de identidad
+ausente, sin trabajo y con envelope de finalización. `correctable`
+sigue la atribución final: un hueco, un origen reutilizado o una
+discontinuidad no quedan corregibles. La compatibilidad `uncertain`→`cancelled` solo vale para la
+transición autenticada del worker detenido. Los runs idle se
+cuentan por existencia de intentos, no por haberlos visitado. Una deuda
+o un pendiente de liquidación permanece visible aunque sobrevivan
+contadores. El prerrequisito de lectura es una base checkpointed: un WAL
+no vacío detiene la consulta sin abrir SQLite. El recibo de texto y el JSON incluyen la
+versión `history-recalculate-v1`, las huellas de entrada y de propuesta,
+la revisión base, el resumen, el detalle paginado y si el inventario está
+completo. El texto expone las mismas categorías numéricas, diagnósticos,
+atribución, publishers, exclusiones y subtotales que el JSON, incluidos
+candidatos CLI sin total. Un inventario truncado o un error técnico de
+lectura, también en publishers de reconciliación, no se puede publicar.
+Documentar el comando no autoriza ejecutarlo sobre el ledger de
+producción ni publicar cifras.
 
 ## `scheduler cursor-retry`
 

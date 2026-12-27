@@ -595,6 +595,7 @@ class SqliteSchedulerStore:
         self._migration_fault_hook = migration_fault_hook
         self._apply_database_permissions = apply_database_permissions
         self._read_only = read_only
+        self._immutable = False
         self.usage_artifacts: object | None = None
         self.usage_ingestion_barrier: str | None = None
         self.usage_backfill_barrier: str | None = None
@@ -609,6 +610,7 @@ class SqliteSchedulerStore:
         db_path: Path,
         *,
         busy_timeout_ms: int = 5000,
+        immutable: bool = False,
     ) -> SqliteSchedulerStore:
         """Open an existing scheduler database without creating or migrating it."""
 
@@ -634,6 +636,7 @@ class SqliteSchedulerStore:
         store._migration_fault_hook = None
         store._apply_database_permissions = apply_database_permissions
         store._read_only = True
+        store._immutable = immutable
         store.usage_artifacts = None
         store.usage_ingestion_barrier = None
         store.usage_backfill_barrier = None
@@ -1925,7 +1928,9 @@ class SqliteSchedulerStore:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         try:
             if self._read_only:
-                uri = f"file:{self.db_path.resolve().as_posix()}?mode=ro"
+                uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+                if getattr(self, "_immutable", False):
+                    uri += "&immutable=1"
                 conn = sqlite3.connect(
                     uri,
                     uri=True,

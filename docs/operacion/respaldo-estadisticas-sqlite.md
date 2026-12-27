@@ -46,6 +46,7 @@ los artefactos porque la importación todavía puede necesitarlos.
 ai_dev_loop scheduler usage-backfill --all --check --output json
 ai_dev_loop scheduler usage-backfill --all --apply --batch-size 32 --max-attempts 100 --output json
 ai_dev_loop scheduler usage-backfill --resume JOB_ID --output json
+ai_dev_loop scheduler usage-recalculate --all --check --output json
 ```
 
 Hace falta exactamente un alcance (`--all`, `--run-id` o `--project-name`) y
@@ -58,6 +59,42 @@ texto y el JSON incluyen `job_id` y `job_status`. `--resume` implica apply y
 rechaza otro alcance u otros límites. Repite apply o resume hasta que el
 trabajo termine o se detenga de forma explícita. No lances agentes y no borres
 fuentes porque un job figure `completed`.
+
+`scheduler usage-recalculate --all --check` es una operación distinta: evalúa
+el histórico y emite una propuesta sin publicar. No sustituye al backfill de
+materialización y no escribe revisiones. Úsala sobre una copia aislada y
+checkpointed para separar cifras originales, extremos observados,
+corregidas conocidas, candidatos sin verificar y conflictos. El original
+histórico permanece aunque el alcance corregido o la continuidad no se
+puedan establecer. Un original de 290 en un intento con acumulados 100
+y 160 más revisor 30 no se colapsa al extremo 160. El texto y el JSON
+describen el mismo resultado, incluido `correctable`. Si
+`engine.sqlite3-wal` no está vacío, checkpoint primero; la consulta no
+abre un WAL pendiente. La URI de solo lectura escapa la ruta
+absoluta del ledger, y el guardia WAL usa ese mismo archivo físico
+aunque `engine.sqlite3` sea un enlace. Un checkpoint de run cuyo
+digest, objeto o `run_id` no coincide, un binding o publisher de
+hecho alterado, un
+journal, metadata fijada o una observación fijada con digest
+contradictorio, también si falta la fuente hermana, una
+procedencia `cursor_events` contradictoria, un inventario truncado, un
+error técnico de lectura o una deuda pendiente no autorizan a publicar.
+Un terminal compatible prevalece sobre un prefijo de evento, también
+cuando la captura está incompleta o un candidato hermano fue
+rechazado. Un conflicto Cursor conserva la cifra de evento
+independiente ya verificada. Un aborto posterior no promociona un
+total sobre un conflicto ya establecido. Una obligación pendiente
+conserva el original retenido. Metadata de diagnóstico alterada,
+`cursor_events` vacío o `null` con offsets, una observación
+anterior alterada, un despacho o una procedencia contradictorios
+en la observación seleccionada Cursor o Codex, un orden de digest
+del hecho distinto de sus rutas, y un archivo de observación con
+permisos inseguros o por encima de 32 KiB entran en conflicto o
+dejan el inventario incompleto, también si falta el journal de
+origen. Si la revisión posterior está autenticada y la prueba
+anterior no está disponible, se conserva el aporte posterior. Un
+hold de preparación o una interrupción previa al envío autenticados
+quedan `not_applicable`.
 
 ## 4. Comparar totales y preparación
 

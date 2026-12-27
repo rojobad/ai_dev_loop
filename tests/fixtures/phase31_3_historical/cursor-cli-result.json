@@ -1,0 +1,9 @@
+{
+  "type": "result",
+  "usage": {
+    "inputTokens": 11,
+    "outputTokens": 7,
+    "cacheReadTokens": 3,
+    "cacheWriteTokens": 2
+  }
+}

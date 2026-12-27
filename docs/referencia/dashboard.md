@@ -212,7 +212,26 @@ hecha al importar no se repite al leer, y una fila estadística no autoriza
 reanudar un agente. Los alcances de cohorte, el filtro de modelo y el formato
 de fechas permanecen los de DUX-06/09. Una restauración de solo el archivo
 SQLite conserva esos alcances y estos números; no añade un control Apply ni
-reconstruye prompts. El procedimiento de operador está en
+reconstruye prompts. `scheduler usage-recalculate --all --check` es una
+vista previa administrativa aparte: no cambia las lecturas públicas ni la
+presentación del Dashboard. Esa consulta exige un ledger checkpointed,
+autentica el checkpoint del run, conserva los originales históricos
+separados de la propuesta corregida, autentica bindings y publishers de
+hechos y observaciones, conserva los aportes Cursor independientes bajo
+conflicto, distingue ausencia genuina de un error de lectura y no abre
+un WAL pendiente. Conserva un total acumulado válido frente a un
+prefijo incompleto, autentica por separado una obligación pendiente,
+autentica el despacho y la procedencia de la observación seleccionada
+Cursor o Codex junto con la pareja de ruta y digest del hecho,
+exige el digest de una publicación anterior antes de conservar su
+prefijo, conserva una revisión posterior autenticada si la prueba
+anterior no está disponible, inspecciona los archivos de observación
+con el límite y los permisos aceptados también sin metadata o sin
+journal de origen, autentica el journal o la metadata presentes
+aunque falte la fuente hermana, abre el ledger con una URI escapada, aplica el
+guardia WAL al archivo físico
+y trata un hold de preparación autenticado como `not_applicable`. El
+procedimiento de operador está en
 [Respaldo de estadísticas SQLite](../operacion/respaldo-estadisticas-sqlite.md).
 
 En el esquema 23, los intentos nuevos de Codex usan una contribución por
