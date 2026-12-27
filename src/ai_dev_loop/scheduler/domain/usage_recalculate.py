@@ -81,6 +81,11 @@ class RecalculateAttempt(_PreviewModel):
     publisher_attempt_id: str | None = None
     effect_kind: str | None = None
     correctable: StrictBool = False
+    corrected_native: ProviderNativeUsage | None = Field(None, exclude=True)
+    corrected_normalized: NormalizedUsage | None = Field(None, exclude=True)
+    session_key: str | None = Field(None, exclude=True)
+    previous_attempt_id: str | None = Field(None, exclude=True)
+    inference: StrictBool = Field(False, exclude=True)
 
 
 class RecalculateSummary(_PreviewModel):

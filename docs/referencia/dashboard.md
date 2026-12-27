@@ -214,7 +214,11 @@ de fechas permanecen los de DUX-06/09. Una restauración de solo el archivo
 SQLite conserva esos alcances y estos números; no añade un control Apply ni
 reconstruye prompts. `scheduler usage-recalculate --all --check` es una
 vista previa administrativa aparte: no cambia las lecturas públicas ni la
-presentación del Dashboard. Esa consulta exige un ledger checkpointed,
+presentación del Dashboard. Tras `--apply`, las mismas lecturas SQLite
+usan la revisión publicada, conservan modelo, rol, etapa, categorías
+y cobertura, y fallan cerrado si la evidencia seleccionada no
+autentica. DUX-06/09, cohortes y el formato de fechas permanecen
+iguales; no hay un control visual nuevo. Esa consulta exige un ledger checkpointed,
 autentica el checkpoint del run, conserva los originales históricos
 separados de la propuesta corregida, autentica bindings y publishers de
 hechos y observaciones, conserva los aportes Cursor independientes bajo
@@ -249,6 +253,13 @@ propia cobertura y, si es parcial, su cota inferior.
 Cuando el alcance contiene también intentos corregidos de Codex,
 `codex_historical_excluded` deja los antiguos sin importe y mantiene sus
 intentos en la cobertura. Los filtros locales operan sobre esas mismas filas.
+Tras una publicación histórica, `history_publication_v1` indica que el
+alcance pedido usa la revisión activa. Un run posterior al corte, fuera
+de esa revisión, no recibe esa marca. La lectura autentica la
+selección contra su recibo durable, recorre la pertenencia con el
+mismo plazo y la misma cancelación, y solo recupera los payloads
+completos de los runs pedidos. El Dashboard no añade controles ni
+cambia DUX-06/09.
 
 `configuredModel` sale de la invocación autenticada de ese intento. Cursor usa
 el modelo del turno; el implementer Codex usa su modelo; el reviewer usa el

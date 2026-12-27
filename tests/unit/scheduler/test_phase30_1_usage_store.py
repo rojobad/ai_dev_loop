@@ -136,10 +136,10 @@ def _fact(
 def test_fresh_store_is_usage_schema_21(tmp_path: Path) -> None:
     db = tmp_path / "engine.sqlite3"
     store = SqliteSchedulerStore(db)
-    assert SCHEMA_VERSION == 23
+    assert SCHEMA_VERSION == 24
     assert not (tmp_path / "artifacts").exists()
     with store.begin_read() as conn:
-        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 23
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 24
         names = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master")}
         assert store.schema_supports_usage_statistics(conn) is True
     assert "scheduler_usage_attempt_facts" in names
@@ -166,7 +166,7 @@ def test_migration_fault_rolls_back_to_v20_and_retries(tmp_path: Path) -> None:
 
     store = SqliteSchedulerStore(db)
     with store.begin_read() as conn:
-        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 23
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == 24
         assert store.schema_supports_usage_statistics(conn) is True
 
 
@@ -174,6 +174,12 @@ def test_readonly_v20_does_not_migrate(tmp_path: Path) -> None:
     db = tmp_path / "engine.sqlite3"
     SqliteSchedulerStore(db)
     with sqlite3.connect(db) as conn:
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_receipts")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_recalculate_items")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_recalculate_jobs")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_active")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_items")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_versions")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_active")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_revisions")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_boundaries")

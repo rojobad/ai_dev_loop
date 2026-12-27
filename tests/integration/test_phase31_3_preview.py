@@ -208,6 +208,12 @@ def _checkpoint(database: Path) -> None:
 
 def _downgrade_to_schema_22(database: Path) -> None:
     with sqlite3.connect(database) as conn:
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_receipts")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_recalculate_items")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_recalculate_jobs")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_active")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_items")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_versions")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_active")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_revisions")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_boundaries")
@@ -332,9 +338,10 @@ def test_h01_preview_is_read_only_and_inventories_runs(
     assert "known" in classifications
     with sqlite3.connect(scheduler_paths["db_path"]) as conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
-    assert version == 23
-    assert "scheduler_usage_recalculate_jobs" not in tables
+    assert version == 24
+    with sqlite3.connect(scheduler_paths["db_path"]) as conn:
+        jobs = conn.execute("SELECT COUNT(*) FROM scheduler_usage_recalculate_jobs").fetchone()[0]
+    assert jobs == 0
 
 
 def test_h01_schema_22_and_pre_21_do_not_migrate(isolated_xdg: Path) -> None:
@@ -342,6 +349,12 @@ def test_h01_schema_22_and_pre_21_do_not_migrate(isolated_xdg: Path) -> None:
     database.parent.mkdir(parents=True)
     SqliteSchedulerStore(database)
     with sqlite3.connect(database) as conn:
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_receipts")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_recalculate_items")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_recalculate_jobs")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_active")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_items")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_versions")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_active")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_revisions")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_boundaries")
@@ -4060,7 +4073,10 @@ def test_f14_small_attempt_limit_does_not_load_every_attempt(
                 unbounded.append(text)
             if "scheduler_codex_usage_identities" in text:
                 identity_sql.append(text)
-                if "WHERE" not in text or "session_key IN" not in text:
+                bounded = (
+                    "session_key IN" in text or "attempt_id =" in text or "attempt_id IN" in text
+                )
+                if "WHERE" not in text or not bounded:
                     unbounded.append(text)
 
         conn.set_trace_callback(trace)
@@ -4071,7 +4087,10 @@ def test_f14_small_attempt_limit_does_not_load_every_attempt(
     monkeypatch.setattr(sqlite3, "connect", original_connect)
     assert unbounded == []
     assert identity_sql
-    assert all("session_key IN" in sql for sql in identity_sql)
+    assert all(
+        "session_key IN" in sql or "attempt_id =" in sql or "attempt_id IN" in sql
+        for sql in identity_sql
+    )
     with sqlite3.connect(scheduler_paths["db_path"]) as conn:
         identity_rows = conn.execute(
             "SELECT COUNT(*) FROM scheduler_codex_usage_identities"

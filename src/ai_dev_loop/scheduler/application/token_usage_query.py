@@ -6,7 +6,7 @@ import json
 import sqlite3
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, cast
 
@@ -68,6 +68,10 @@ from ai_dev_loop.scheduler.infrastructure.readonly_protected_artifacts import (
 from ai_dev_loop.scheduler.infrastructure.sqlite_store import (
     CODEX_USAGE_SCHEMA_VERSION,
     SqliteSchedulerStore,
+)
+from ai_dev_loop.scheduler.infrastructure.usage_publication import (
+    load_active_publication,
+    published_contribution,
 )
 
 _INFERENCE_EFFECTS = frozenset(
@@ -794,6 +798,29 @@ def _validated_codex_selection(
     return selection
 
 
+def _published_attempt(ledger: sqlite3.Row, row: sqlite3.Row) -> _Attempt | None:
+    classification = str(row["classification"])
+    if classification == "not_applicable" or int(row["inference"]) == 0:
+        return None
+    provider = row["provider"]
+    role = row["role"]
+    stage = row["stage"]
+    if provider not in {"cursor", "codex"} or role not in {"implementer", "reviewer"}:
+        raise usage_statistics_corrupt()
+    if stage not in {"initial", "correction", "review"}:
+        raise usage_statistics_corrupt()
+    return _Attempt(
+        run_id=str(row["run_id"]),
+        attempt_id=str(row["attempt_id"]),
+        dispatch_id=str(ledger["dispatch_id"]),
+        provider=cast(Literal["cursor", "codex"], provider),
+        role=cast(Literal["implementer", "reviewer"], role),
+        stage=cast(Literal["initial", "correction", "review"], stage),
+        configured_model=None if row["configured_model"] is None else str(row["configured_model"]),
+        outcome=None,
+    )
+
+
 def _ledger_attempt(row: sqlite3.Row) -> _Attempt | None:
     """Attribute an attempt from the ledger effect without opening artifacts."""
 
@@ -942,6 +969,12 @@ class TokenUsageReadService:
         diagnostics: list[str] = []
         unattributed = 0
         modern = self.store._user_version(conn) >= CODEX_USAGE_SCHEMA_VERSION
+        published = load_active_publication(
+            conn,
+            run_ids=run_ids,
+            checkpoint=None if checkpoint is None else lambda: _checkpoint(checkpoint),
+        )
+        published_items = {} if published is None else published[1]
         legacy_ids: set[str] = set()
         corrected = False
         for run_id in run_ids:
@@ -966,12 +999,22 @@ class TokenUsageReadService:
                 _checkpoint(checkpoint)
                 attempt_id = str(row["attempt_id"])
                 if effect_kind != RUN_CURSOR_TURN_EFFECT_KIND:
-                    if not modern or historical(conn, attempt_id):
+                    if attempt_id in published_items:
+                        corrected = True
+                    elif not modern or historical(conn, attempt_id):
                         legacy_ids.add(attempt_id)
                     else:
                         corrected = True
                 fact = self.store.get_usage_attempt_fact(conn, attempt_id)
                 if fact is None:
+                    published_row = published_items.get(attempt_id)
+                    if published_row is not None:
+                        projected = _published_attempt(row, published_row)
+                        if projected is None:
+                            continue
+                        attempts[attempt_id] = projected
+                        completeness[attempt_id] = False
+                        continue
                     if str(row["status"]) not in {
                         "completed",
                         "failed",
@@ -1067,6 +1110,50 @@ class TokenUsageReadService:
                     completeness[attempt_id] = all(item.availability == "known" for item in loaded)
                 else:
                     completeness[attempt_id] = False
+        if published_items:
+            diagnostics.append("history_publication_v1")
+            for attempt_id, row in published_items.items():
+                classification = str(row["classification"])
+                if classification == "not_applicable" or int(row["inference"]) == 0:
+                    attempts.pop(attempt_id, None)
+                    observations.pop(attempt_id, None)
+                    completeness.pop(attempt_id, None)
+                    continue
+                if attempt_id not in attempts:
+                    continue
+                current = attempts[attempt_id]
+                provider = row["provider"]
+                role = row["role"]
+                stage = row["stage"]
+                if (
+                    provider in {"cursor", "codex"}
+                    and role
+                    in {
+                        "implementer",
+                        "reviewer",
+                    }
+                    and stage in {"initial", "correction", "review"}
+                ):
+                    attempts[attempt_id] = replace(
+                        current,
+                        provider=cast(Literal["cursor", "codex"], provider),
+                        role=cast(Literal["implementer", "reviewer"], role),
+                        stage=cast(Literal["initial", "correction", "review"], stage),
+                        configured_model=(
+                            None
+                            if row["configured_model"] is None
+                            else str(row["configured_model"])
+                        ),
+                    )
+                contribution = published_contribution(row)
+                if contribution is None:
+                    observations.pop(attempt_id, None)
+                    completeness[attempt_id] = False
+                else:
+                    observations[attempt_id] = [contribution]
+                    completeness[attempt_id] = contribution.availability == "known"
+                legacy_ids.discard(attempt_id)
+                corrected = True
         if corrected:
             diagnostics.append("codex_delta_v1")
         if legacy_ids:

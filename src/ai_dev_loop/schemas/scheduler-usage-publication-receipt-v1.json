@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "scheduler-usage-publication-receipt-v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "algorithm_version",
+    "mode",
+    "scope",
+    "job_id",
+    "job_status",
+    "revision_id",
+    "previous_revision_id",
+    "proposal_digest",
+    "input_digest",
+    "base_revision",
+    "attempt_set_digest",
+    "published",
+    "diagnostics",
+    "original_known_total",
+    "corrected_known_total",
+    "fit_to_publish",
+    "inventory_complete"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "algorithm_version": { "const": "history-recalculate-v1" },
+    "mode": { "enum": ["apply", "resume", "revert"] },
+    "scope": { "const": "all" },
+    "job_id": { "type": ["string", "null"] },
+    "job_status": {
+      "enum": ["not_started", "running", "completed", "stopped", "conflict"]
+    },
+    "revision_id": { "type": ["string", "null"] },
+    "previous_revision_id": { "type": ["string", "null"] },
+    "proposal_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "input_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "base_revision": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "attempt_set_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "published": { "type": "boolean" },
+    "diagnostics": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,79}$" }
+    },
+    "original_known_total": { "type": ["integer", "null"], "minimum": 0 },
+    "corrected_known_total": { "type": ["integer", "null"], "minimum": 0 },
+    "fit_to_publish": { "type": "boolean" },
+    "inventory_complete": { "type": "boolean" }
+  }
+}

@@ -145,6 +145,12 @@ def test_check_on_schema_21_does_not_migrate_or_create_job_tables(tmp_path: Path
     database = tmp_path / "engine.sqlite3"
     SqliteSchedulerStore(database)
     with sqlite3.connect(database) as conn:
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_receipts")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_recalculate_items")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_recalculate_jobs")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_active")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_items")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_versions")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_active")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_revisions")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_boundaries")
@@ -181,6 +187,12 @@ def test_cli_check_does_not_migrate_schema_21(isolated_xdg: Path) -> None:
     database.parent.mkdir(parents=True)
     SqliteSchedulerStore(database)
     with sqlite3.connect(database) as conn:
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_receipts")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_recalculate_items")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_recalculate_jobs")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_active")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_items")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_versions")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_active")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_revisions")
         conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_boundaries")

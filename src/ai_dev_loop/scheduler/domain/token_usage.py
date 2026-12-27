@@ -47,6 +47,15 @@ class NormalizedUsage(_UsageModel):
     total_tokens: StrictInt = Field(ge=0)
 
 
+class PublishedUsageContribution(_UsageModel):
+    """Public contribution selected by an immutable publication revision."""
+
+    provider: UsageProvider
+    availability: UsageAvailability
+    native: ProviderNativeUsage
+    normalized: NormalizedUsage
+
+
 class UsageObservationV1(_UsageModel):
     schema_version: Literal[1] = 1
     normalization_version: Literal["provider-usage-v1"] = "provider-usage-v1"

@@ -374,6 +374,12 @@ ai_dev_loop scheduler usage-backfill (--all | --run-id ID | --project-name NAME)
     [--output text|json]
 ai_dev_loop scheduler usage-recalculate --all --check
     [--batch-size N] [--offset N] [--max-attempts N] [--output text|json]
+ai_dev_loop scheduler usage-recalculate --all --apply --expected-digest SHA256
+    [--batch-size N] [--max-attempts N] [--output text|json]
+ai_dev_loop scheduler usage-recalculate --resume JOB_ID
+    [--batch-size N] [--max-attempts N] [--output text|json]
+ai_dev_loop scheduler usage-recalculate --revert REVISION --expected-digest SHA256
+    [--output text|json]
 ai_dev_loop scheduler list [--output text|json]
 ai_dev_loop scheduler abort <run-id> [--output text|json]
 ai_dev_loop scheduler history <run-id> [--limit N] [--order oldest|newest] [--output text|json]
@@ -412,6 +418,13 @@ aportan el incremento de su propia sesión y rol. Por ejemplo, tres cierres de
 sucesor, su directo muestra 50 y el linaje 210. El filtro nunca cambia el
 límite de partida. Sin un límite anterior verificable, `codex_boundary_gap`
 deja ese tramo fuera del total. Un cero medido sí cuenta.
+
+Desde el esquema 24, una publicación histórica activa sustituye esas
+lecturas públicas por la contribución publicada de cada intento incluido.
+`history_publication_v1` marca esa selección cuando el alcance
+consultado incluye intentos de la revisión activa. Un intento posterior
+al corte publicado sigue el contrato vigente y no se mezcla con el
+original histórico.
 
 Codex puede emitir los contadores en `stdout`. Si solo se trunca `stderr`, el
 scheduler conserva los incrementos verificados aunque bloquee al implementador
@@ -559,9 +572,57 @@ lectura, distinta del backfill. Inventaría proyectos, runs, linajes,
 secuencias, intentos y publishers del ledger existente y propone, por
 intento, qué cifra se puede corregir, qué evidencia falta y qué importes
 deben permanecer separados. `--check` no migra, no escribe, no crea
-directorios y no abre el SDK. No hay `--apply`, `--resume` ni reversión
-en esta superficie. `usage-backfill --check` sigue sin consultar fuentes
-para hechos ya comprometidos.
+directorios y no abre el SDK. Un ledger en esquema 23 sigue siendo
+legible para esa vista previa. `usage-backfill --check` sigue sin
+consultar fuentes para hechos ya comprometidos.
+
+La publicación histórica usa modos exclusivos. `--all --apply
+--expected-digest SHA256` exige la huella de una propuesta apta,
+completa y sin actividad incompatible. En el esquema 24 la huella
+aprobada incluye los contadores nativos y normalizados efectivos,
+también el razonamiento opcional, y las observaciones autenticadas
+de todo el inventario. `--resume JOB_ID` continúa el mismo trabajo
+con los límites congelados. Un apply repetido con
+límites distintos de un trabajo interrumpido se rechaza sin cambiar
+ese trabajo. `--revert REVISION
+--expected-digest SHA256` retira la publicación activa si la huella
+coincide y no aparecieron descendientes dependientes. Los modos no se
+combinan. La migración al esquema 24 es un paso aparte: se ensaya
+sobre una copia, se checkpointa y se aprueba la propuesta de `--check`
+posterior a esa migración. `--apply`, `--resume` y `--revert` admiten
+el pedido en solo lectura y no migran un ledger histórico. Un rechazo
+por esquema, digest, trabajo ausente, actividad incompatible o
+propuesta inválida deja autoridad y `user_version` intactos. Tras la
+admisión, la escritura checkpointa el WAL. Un trabajo candidato nunca
+es fuente pública. Un pedido repetido de la misma propuesta ya
+publicada no crea otra revisión. La huella de `--check` en el esquema
+24 incluye la generación y la revisión de selección vigentes. Tras
+`--revert` esa huella cambia; reutilizar el digest anterior resuelve
+el recibo durable y no republica lo retirado. Un reintento de un
+trabajo ya completado usa el recibo congelado aunque falten fuentes o
+haya actividad posterior independiente, e informa si esa transición
+sigue efectiva. `--resume` reclama el escritor antes de cualquier
+cambio de estado y rechaza límites distintos, un trabajo en
+conflicto, metadata congelada alterada o una propuesta cambiada.
+Un ítem en conflicto deja el trabajo en conflicto terminal y no
+se reanuda. Si la fuente cambia mientras un trabajo aprobado sigue
+interrumpido, un apply de esa misma huella o un `--resume` deja el
+trabajo en conflicto durable. Restaurar los bytes no rehabilita la
+huella anterior: hace falta un `--check` nuevo. Una identidad de
+sesión contradictoria invalida la propuesta y la activación. El
+recibo almacenado se valida contra
+`scheduler-usage-publication-receipt-v1.json`; un recibo de
+publicación con un trabajo no completado es corrupción y no se
+reanuda. El
+`JOB_ID` de un trabajo interrumpido está en el recibo y en
+`scheduler_usage_recalculate_jobs`; los límites congelados son
+`batch_size` y `max_attempts` de esa fila. `--revert` rechaza un
+objetivo obsoleto, ajeno o bloqueado por un descendiente dependiente
+y pide un ensayo nuevo. El texto y el JSON informan `job_id`,
+`job_status`, `revision_id`, las huellas y si la selección quedó
+publicada. Los códigos de salida administrativos son 0 en éxito, 2
+en uso inválido, 4 en validación o esquema y 1 en conflicto,
+ausencia, ocupación o corrupción.
 
 La vista previa usa primero los hechos SQLite autenticados. Un JSONL de
 Codex o un resultado de Cursor solo completa límites cuando el digest de

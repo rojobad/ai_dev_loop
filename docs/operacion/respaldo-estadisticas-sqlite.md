@@ -54,7 +54,7 @@ exactamente un modo (`--check` o `--apply`). `--check` no migra, no escribe y
 no abre artefactos para validar observaciones ya comprometidas; si falta una
 fila exigida, no pertenece al hecho o su contador no coincide, el comando falla
 sin reparar. `--apply` abre el store normal, migra si el ledger todavía no está
-en el esquema 23 e importa como máximo `--max-attempts` intentos. El recibo de
+en el esquema 24 e importa como máximo `--max-attempts` intentos. El recibo de
 texto y el JSON incluyen `job_id` y `job_status`. `--resume` implica apply y
 rechaza otro alcance u otros límites. Repite apply o resume hasta que el
 trabajo termine o se detenga de forma explícita. No lances agentes y no borres
@@ -119,6 +119,8 @@ asentamiento o un conflicto sí dejan `remaining` por encima de cero.
 En el esquema 23, compara además los diagnósticos de atribución y los
 incrementos de Codex en directo y en linaje. La copia SQLite incluye los
 límites, las revisiones, la selección activa y las huellas opacas de sesión.
+En el esquema 24 la misma copia incluye también la publicación histórica
+activa, si existe.
 La preparación del backfill comprueba la materialización de hechos y la
 integridad de las atribuciones seleccionadas. Un hecho materializado puede seguir
 sin incremento atribuible. Los totales históricos v1 pueden solaparse.
@@ -159,3 +161,109 @@ La integridad numérica de SQLite es distinta de la autenticación del contenido
 fuente y de la autoridad de recuperación. La copia de un solo archivo no
 autoriza `scheduler start`, reintentos, review, commits, push, limpieza ni
 borrado.
+
+## 7. Publicación histórica en la Beelink
+
+Este apartado es el procedimiento de mantenimiento posterior a 31.4. No
+autoriza a ejecutarlo. Hace falta una ventana, un respaldo verificado y
+la aprobación explícita del operador sobre la propuesta. La aprobación
+de diseño o de una secuencia no concede ese permiso. Los comandos no
+instalan el paquete, no cambian el timer, no borran datos y no acceden
+a respaldos externos por sí solos.
+
+1. **Preparar el corte.** Identifica el paquete actual y el aceptado,
+   `user_version`, usuario, raíces XDG, espacio y destino privado del
+   respaldo. Espera una ventana sin ejecuciones ni escritores. Coordina
+   el timer solo por la vía del operador. No canceles agentes ni liberes
+   reservas. Si no hay ventana, aplaza.
+2. **Respaldar antes de migrar.** Con writers detenidos, checkpoint y
+   copia SQLite por la API de backup. Verifica `PRAGMA integrity_check`,
+   `PRAGMA foreign_key_check` y una restauración en otra raíz. No copies
+   el archivo principal con WAL pendiente. Conserva artefactos,
+   manifiestos, configuración aprobada y el paquete anterior con
+   permisos restringidos. No copies secretos ni transcripciones.
+3. **Ensayar en una copia aislada.** Sin ticks, agentes ni servicios.
+   El CLI resuelve el ledger por `XDG_STATE_HOME`, no por un argumento
+   `COPY`. Cada comando de este paso corre en el entorno aislado de
+   abajo. No reutilices el `HOME` ni el `XDG_STATE_HOME` por defecto
+   del operador. Sobre esa copia, migra al esquema 24 con el paquete
+   aceptado en un paso separado de `--apply`, checkpoint, descubre el
+   `JOB_ID` y los límites congelados si un trabajo quedó a medias, y
+   entonces:
+
+```bash
+# Raíz de ensayo. Distinta del ledger por defecto del operador.
+export REHEARSAL_ROOT="$(mktemp -d)"
+export HOME="$REHEARSAL_ROOT/home"
+export XDG_STATE_HOME="$REHEARSAL_ROOT/state"
+export XDG_CONFIG_HOME="$REHEARSAL_ROOT/config"
+export XDG_CACHE_HOME="$REHEARSAL_ROOT/cache"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" \
+  "$XDG_STATE_HOME/ai_dev_loop/artifacts"
+chmod 700 "$XDG_STATE_HOME" "$XDG_STATE_HOME/ai_dev_loop"
+# COPY es el directorio de la copia checkpointed: engine.sqlite3 y artifacts/.
+cp COPY/engine.sqlite3 "$XDG_STATE_HOME/ai_dev_loop/engine.sqlite3"
+cp -a COPY/artifacts/. "$XDG_STATE_HOME/ai_dev_loop/artifacts/"
+python -c "from ai_dev_loop.scheduler.infrastructure.paths import default_engine_db_path, default_artifact_root; print(default_engine_db_path()); print(default_artifact_root())"
+# Las dos rutas impresas deben ser
+# $XDG_STATE_HOME/ai_dev_loop/engine.sqlite3 y
+# $XDG_STATE_HOME/ai_dev_loop/artifacts.
+python -c "from ai_dev_loop.scheduler.infrastructure.sqlite_store import SqliteSchedulerStore; SqliteSchedulerStore('$XDG_STATE_HOME/ai_dev_loop/engine.sqlite3')"
+sqlite3 "$XDG_STATE_HOME/ai_dev_loop/engine.sqlite3" "PRAGMA wal_checkpoint(TRUNCATE);"
+sqlite3 "$XDG_STATE_HOME/ai_dev_loop/engine.sqlite3" "PRAGMA user_version;"
+sqlite3 "$XDG_STATE_HOME/ai_dev_loop/engine.sqlite3" "SELECT job_id, status, batch_size, max_attempts, proposal_digest FROM scheduler_usage_recalculate_jobs;"
+ai_dev_loop scheduler usage-recalculate --all --check --output json
+ai_dev_loop scheduler usage-recalculate --all --apply --expected-digest SHA256 --output json
+ai_dev_loop scheduler usage-recalculate --resume JOB_ID --batch-size N --max-attempts N --output json
+ai_dev_loop scheduler usage RUN_ID --output json
+ai_dev_loop scheduler usage-recalculate --revert REVISION --expected-digest SHA256 --output json
+```
+
+   El `python -c` del store abre esa copia ya colocada en el ledger
+   aislado y la migra; no publica. `--check` no migra. Conserva el
+   mismo `HOME` y las mismas raíces XDG en todos los comandos de este
+   paso. Sustituye `COPY`, `SHA256`, `JOB_ID`, `N`, `RUN_ID` y
+   `REVISION` por los valores de esa copia. Los pasos 1, 2, 5 y 6 de
+   esta sección 7 son la ventana de producción y no usan este entorno
+   de ensayo.
+
+   `--check` no migra. `--apply` tampoco migra: un ledger en esquema 23
+   se rechaza sin cambiar autoridad ni `user_version`. La huella
+   aprobada se toma después de migrar la copia, porque incluye
+   `user_version`. En el esquema 24 esa huella incluye los contadores
+   nativos y normalizados efectivos, también el razonamiento opcional,
+   y las observaciones autenticadas de todo el inventario. Compara
+   proyecto, modelo, rol, etapa, cobertura, categorías disjuntas, run
+   directo, linaje, inspect y secuencia.
+   Coteja la ventana fija por intentos congelados, no por el total
+   actual de una sesión. La cohorte del Dashboard usa el primer
+   lanzamiento y puede diferir. Si faltan fuentes, informa el
+   subconjunto verificable y conserva los originales. Restaura también
+   una copia de solo `engine.sqlite3` y repite `scheduler usage` sin
+   artefactos ni proveedores. Un trabajo interrumpido se reanuda con
+   `--resume JOB_ID` y los mismos `--batch-size` y `--max-attempts`.
+   Un conflicto queda persistido; no se reanuda ese trabajo.
+4. **Decidir.** Entrega diferencias, incertidumbres, conflictos,
+   cobertura, hashes de entrada y versión candidata. Exige aprobación
+   explícita de esa propuesta. Ante conflicto de integridad, diferencia
+   inexplicada o corte cambiado, detén y renueva el ensayo. Si volvieron
+   writers, crea un respaldo nuevo.
+5. **Aplicar y verificar.** En la ventana confirmada usa solo el paquete
+   aceptado. Conserva recibos. Valida `integrity_check`, el puntero
+   activo, las cifras públicas, categorías, cobertura, un replay de
+   `--apply` sin otra revisión y el estado del scheduler. El trabajo
+   posterior al corte sigue visible y separado. Reanuda el servicio
+   solo con la acción operativa autorizada. Éxito sale 0; uso inválido
+   2; validación o esquema 4; conflicto, trabajo ausente, escritor
+   ocupado o corrupción 1.
+6. **Recuperar.** Antes de publicar, `--resume` el mismo `JOB_ID` o deja
+   el trabajo inactivo. Un trabajo en conflicto no se reanuda. Después,
+   `--revert` la revisión activa con su huella. Tras revertir, una
+   nueva publicación exige `--check` y aprobación frescas. Si
+   aparecieron descendientes dependientes, la reversión se detiene y
+   hace falta un ensayo nuevo que preserve lo posterior. Si el
+   problema es de esquema o paquete, una restauración física solo
+   procede con autorización, writers detenidos y prueba de que no se
+   perderán commits posteriores. No degrades el binario sobre un
+   `user_version` superior, no sustituyas la base a ciegas y no borres
+   nada. La vuelta atrás estadística no deshace la migración de esquema.

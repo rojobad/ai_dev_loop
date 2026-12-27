@@ -134,6 +134,33 @@ $XDG_STATE_HOME/ai_dev_loop/
   exista. Un error técnico posterior, incluido un publisher oversized
   o un journal que supera el límite, deja el inventario incompleto.
   La publicación de una revisión nueva queda fuera de esta consulta.
+- El esquema 24 añade versiones inmutables de publicación histórica,
+  ítems por intento, la selección activa, trabajos de recálculo y
+  recibos. Esas filas guardan ids, revisiones, contadores y códigos de
+  diagnóstico. No guardan prompts, parches, ids de sesión ni texto
+  fuente. Un trabajo candidato no alimenta las lecturas públicas.
+  `--apply`, `--resume` y `--revert` escriben esas tablas después de
+  una admisión de solo lectura. `--check` y un pedido administrativo
+  rechazado no migran ni escriben. Las consultas públicas de uso,
+  inspect y Dashboard autentican la selección activa contra el recibo
+  durable de publicación o reversión, el digest de pertenencia, la
+  atribución de cada ítem del alcance y los contadores publicados
+  dentro del mismo snapshot SQLite, y fallan cerrado si esa evidencia
+  falta o cambió. Un puntero histórico solo es válido en la generación
+  inicial o tras un recibo de reversión coincidente.
+  La propuesta y la activación exigen que una fila de identidad
+  existente coincida con la sesión reconstruida; si no hay fila, la
+  reconstrucción histórica sigue siendo válida. Un conflicto de
+  fuente queda en el trabajo y entra en la huella de `--check`, así
+  que restaurar la fuente no reautoriza la propuesta anterior. Un
+  apply con límites distintos de un trabajo interrumpido no lo
+  marca en conflicto. El recibo durable se autentica por el esquema
+  v1 completo; un recibo de publicación exige el trabajo completado.
+  En el esquema 24 la aprobación y la revalidación transaccional
+  atan los contadores nativos y normalizados efectivos, incluido el
+  razonamiento opcional, y el digest de cada observación autenticada.
+  El trabajo posterior al corte publicado permanece visible y
+  separado.
 - El esquema 23 registra en `scheduler_codex_usage_legacy` los intentos de
   Codex anteriores a la migración, sin modificar hechos ni observaciones v1.
   La migración recoge las identidades completas disponibles en el estado

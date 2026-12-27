@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ai_dev_loop.scheduler.domain.token_usage import (
     NormalizedUsage,
     ProviderNativeUsage,
+    PublishedUsageContribution,
     UsageObservationV1,
     UsageRole,
     UsageStage,
@@ -431,4 +432,4 @@ def attribute(
     )
 
 
-EffectiveUsage = UsageObservationV1 | CodexContribution
+EffectiveUsage = UsageObservationV1 | CodexContribution | PublishedUsageContribution

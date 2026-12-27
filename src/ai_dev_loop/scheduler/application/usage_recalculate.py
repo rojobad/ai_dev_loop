@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 from collections.abc import Mapping
@@ -78,10 +79,12 @@ from ai_dev_loop.scheduler.domain.token_usage import (
     cursor_event_union,
     cursor_extends,
     cursor_reasoning_fits,
+    normalize_cursor_usage,
     usage_observation_id,
     usage_observation_rel,
 )
 from ai_dev_loop.scheduler.domain.usage_facts import UsageFactPayloadV1, canonical_sha256
+from ai_dev_loop.scheduler.domain.usage_publication import PublicationReceipt
 from ai_dev_loop.scheduler.domain.usage_recalculate import (
     RecalculateAttempt,
     RecalculateReceipt,
@@ -116,9 +119,12 @@ from ai_dev_loop.scheduler.infrastructure.readonly_protected_artifacts import (
 )
 from ai_dev_loop.scheduler.infrastructure.sqlite_store import (
     CODEX_USAGE_SCHEMA_VERSION,
+    USAGE_PUBLICATION_SCHEMA_VERSION,
     USAGE_STATISTICS_SCHEMA_VERSION,
     SqliteSchedulerStore,
 )
+
+_OPAQUE_SESSION_KEY = re.compile(r"^[0-9a-f]{64}$")
 
 _MAX_BOUND = 100_000
 _DEFAULT_BATCH_SIZE = 32
@@ -155,11 +161,14 @@ _INTEGRITY_MARKERS = (
 
 @dataclass(frozen=True)
 class UsageRecalculateRequest:
-    mode: Literal["check"]
+    mode: Literal["check", "apply", "resume", "revert"]
     scope: Literal["all"]
     batch_size: int = _DEFAULT_BATCH_SIZE
     offset: int = 0
     max_attempts: int = _DEFAULT_MAX_ATTEMPTS
+    expected_digest: str | None = None
+    resume_job_id: str | None = None
+    revert_revision: str | None = None
 
 
 @dataclass
@@ -233,24 +242,75 @@ def parse_usage_recalculate_request(
     apply: bool = False,
     resume_job_id: str | None = None,
     revert: str | None = None,
+    expected_digest: str | None = None,
     batch_size: int = _DEFAULT_BATCH_SIZE,
     offset: int = 0,
     max_attempts: int = _DEFAULT_MAX_ATTEMPTS,
 ) -> UsageRecalculateRequest:
-    if apply or resume_job_id is not None or revert is not None:
-        raise AppValidationError("usage recalculate apply, resume, and revert are not available")
-    if not all_runs or not check:
-        raise AppValidationError("usage recalculate requires --all and --check")
+    modes = [check, apply, resume_job_id is not None, revert is not None]
+    if sum(bool(item) for item in modes) != 1:
+        raise AppValidationError(
+            "usage recalculate requires exactly one of --check, --apply, --resume, or --revert"
+        )
     if not _valid_bound(batch_size) or not _valid_bound(max_attempts):
         raise AppValidationError("usage recalculate bounds must be integers from 1 to 100000")
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 or offset > _MAX_BOUND:
         raise AppValidationError("usage recalculate offset must be an integer from 0 to 100000")
+    if expected_digest is not None and not _valid_digest(expected_digest):
+        raise AppValidationError("usage recalculate digest must be a SHA-256 hex digest")
+    if resume_job_id is not None and not _valid_job_id(resume_job_id):
+        raise AppValidationError("usage recalculate job id is invalid")
+    if revert is not None and revert != "historical" and not _valid_digest(revert):
+        raise AppValidationError("usage recalculate revision id is invalid")
+    if check:
+        if not all_runs:
+            raise AppValidationError("usage recalculate requires --all and --check")
+        if expected_digest is not None:
+            raise AppValidationError("usage recalculate --check cannot take --expected-digest")
+        return UsageRecalculateRequest(
+            mode="check",
+            scope="all",
+            batch_size=batch_size,
+            offset=offset,
+            max_attempts=max_attempts,
+        )
+    if apply:
+        if not all_runs:
+            raise AppValidationError("usage recalculate apply requires --all")
+        if expected_digest is None:
+            raise AppValidationError("usage recalculate apply requires --expected-digest")
+        if offset:
+            raise AppValidationError("usage recalculate apply cannot take --offset")
+        return UsageRecalculateRequest(
+            mode="apply",
+            scope="all",
+            batch_size=batch_size,
+            max_attempts=max_attempts,
+            expected_digest=expected_digest,
+        )
+    if resume_job_id is not None:
+        if expected_digest is not None or all_runs or offset:
+            raise AppValidationError(
+                "usage recalculate --resume cannot change the original proposal"
+            )
+        return UsageRecalculateRequest(
+            mode="resume",
+            scope="all",
+            batch_size=batch_size,
+            max_attempts=max_attempts,
+            resume_job_id=resume_job_id,
+        )
+    if not expected_digest:
+        raise AppValidationError("usage recalculate revert requires --expected-digest")
+    if all_runs or offset:
+        raise AppValidationError("usage recalculate --revert cannot take --all or --offset")
     return UsageRecalculateRequest(
-        mode="check",
+        mode="revert",
         scope="all",
         batch_size=batch_size,
-        offset=offset,
         max_attempts=max_attempts,
+        expected_digest=expected_digest,
+        revert_revision=revert,
     )
 
 
@@ -259,9 +319,19 @@ def run_usage_recalculate(
     *,
     db_path: Path | None = None,
     artifact_root: Path | None = None,
-) -> RecalculateReceipt:
-    """Evaluate the ledger without migrating, writing, or creating paths."""
+    barrier: str | None = None,
+) -> RecalculateReceipt | PublicationReceipt:
+    """Preview without writing, or publish, resume, and revert an approved proposal."""
 
+    if request.mode != "check":
+        from ai_dev_loop.scheduler.application.usage_publication import run_usage_publication
+
+        return run_usage_publication(
+            request,
+            db_path=db_path,
+            artifact_root=artifact_root,
+            barrier=barrier,
+        )
     database = db_path or default_engine_db_path()
     if not database.is_file():
         raise SchedulerEngineError(
@@ -292,10 +362,27 @@ def evaluate_usage_recalculate(
         return _evaluate(store, conn, artifacts, request)
 
 
-def render_recalculate_report(receipt: RecalculateReceipt, *, output: str) -> str:
+def render_recalculate_report(
+    receipt: RecalculateReceipt | PublicationReceipt, *, output: str
+) -> str:
     payload = receipt.model_dump(mode="json")
     if output == "json":
         return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if isinstance(receipt, PublicationReceipt):
+        return (
+            f"usage recalculate {receipt.mode} scope={receipt.scope} "
+            f"job_status={receipt.job_status} published={str(receipt.published).lower()}\n"
+            f"job_id={receipt.job_id or '-'}\n"
+            f"revision_id={receipt.revision_id or '-'}\n"
+            f"previous_revision_id={receipt.previous_revision_id or '-'}\n"
+            f"proposal_digest={receipt.proposal_digest}\n"
+            f"input_digest={receipt.input_digest}\n"
+            f"base_revision={receipt.base_revision}\n"
+            f"attempt_set_digest={receipt.attempt_set_digest}\n"
+            f"original_known_total={receipt.original_known_total}\n"
+            f"corrected_known_total={receipt.corrected_known_total}\n"
+            f"diagnostics={','.join(receipt.diagnostics) or '-'}\n"
+        )
     summary = receipt.summary
     lines = [
         (
@@ -473,6 +560,7 @@ def _evaluate(
         {item.session for item in drafts if item.session},
     )
     _apply_codex_session_deltas(drafts, origin_claims)
+    _apply_identity_session_evidence(conn, drafts)
     _apply_cursor_reconciliation(conn, artifacts, drafts)
     for item in drafts:
         if item.sdk_dependencies:
@@ -497,30 +585,68 @@ def _evaluate(
         fitness = "ready"
     inventory_complete = not truncated and not technical
     fit_to_publish = fitness == "ready" and inventory_complete
-    input_digest = input_fingerprint(
-        _input_payload(
-            schema,
-            runs,
-            drafts,
-            sequences,
-            lineages,
-            idle,
-            tuple(publisher_keys),
-            truncated=truncated,
-            technical=technical,
-        )
+    input_payload = _input_payload(
+        schema,
+        runs,
+        drafts,
+        sequences,
+        lineages,
+        idle,
+        tuple(publisher_keys),
+        truncated=truncated,
+        technical=technical,
     )
-    proposal_digest = proposal_fingerprint(
-        _proposal_payload(
-            drafts,
-            summary,
-            input_digest=input_digest,
-            fitness=fitness,
-            inventory_complete=inventory_complete,
-            fit_to_publish=fit_to_publish,
-            diagnostics=tuple(diagnostics),
-        )
+    if schema >= USAGE_PUBLICATION_SCHEMA_VERSION:
+        input_payload["categories"] = _category_evidence(drafts)
+    input_digest = input_fingerprint(input_payload)
+    proposal_payload = _proposal_payload(
+        drafts,
+        summary,
+        input_digest=input_digest,
+        fitness=fitness,
+        inventory_complete=inventory_complete,
+        fit_to_publish=fit_to_publish,
+        diagnostics=tuple(diagnostics),
     )
+    if schema >= USAGE_PUBLICATION_SCHEMA_VERSION:
+        proposal_payload["categories"] = _category_evidence(drafts)
+    if schema >= USAGE_PUBLICATION_SCHEMA_VERSION and store.schema_has_table(
+        conn, "scheduler_usage_publication_active"
+    ):
+        active = conn.execute(
+            """
+            SELECT revision_id, generation
+            FROM scheduler_usage_publication_active
+            WHERE scope = 'all'
+            """
+        ).fetchone()
+        if active is None:
+            raise SchedulerEngineError(
+                SchedulerEngineErrorKind.CORRUPTION,
+                "usage publication selection is missing",
+            )
+        proposal_payload["selection"] = {
+            "generation": int(active["generation"]),
+            "revision_id": None if active["revision_id"] is None else str(active["revision_id"]),
+        }
+        if store.schema_has_table(conn, "scheduler_usage_recalculate_jobs"):
+            conflict_rows = conn.execute(
+                """
+                SELECT job_id, proposal_digest, diagnostic_codes
+                FROM scheduler_usage_recalculate_jobs
+                WHERE status = 'conflict'
+                ORDER BY job_id
+                """
+            ).fetchall()
+            proposal_payload["conflicts"] = [
+                {
+                    "job_id": str(row["job_id"]),
+                    "proposal_digest": str(row["proposal_digest"]),
+                    "diagnostic_codes": str(row["diagnostic_codes"]),
+                }
+                for row in conflict_rows
+            ]
+    proposal_digest = proposal_fingerprint(proposal_payload)
     page = drafts[request.offset : request.offset + request.batch_size]
     return RecalculateReceipt(
         base_schema_version=schema,
@@ -3020,6 +3146,8 @@ def _proposal_payload(
 
 
 def _freeze(item: _Draft) -> RecalculateAttempt:
+    counters = _publication_counters(item)
+
     def codes(values: list[str]) -> tuple[str, ...]:
         cleaned = []
         for value in values:
@@ -3053,11 +3181,130 @@ def _freeze(item: _Draft) -> RecalculateAttempt:
         publisher_attempt_id=item.publisher_attempt_id,
         effect_kind=item.effect_kind,
         correctable=item.correctable,
+        corrected_native=counters[0],
+        corrected_normalized=counters[1],
+        session_key=_opaque_session_key(item.session),
+        previous_attempt_id=item.previous_attempt_id,
+        inference=item.inference,
     )
+
+
+def _apply_identity_session_evidence(conn: sqlite3.Connection, drafts: list[_Draft]) -> None:
+    tables = {
+        str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if "scheduler_codex_usage_identities" not in tables:
+        return
+    for draft in drafts:
+        identity = conn.execute(
+            """
+            SELECT session_key FROM scheduler_codex_usage_identities
+            WHERE attempt_id = ?
+            """,
+            (draft.attempt_id,),
+        ).fetchone()
+        if identity is None:
+            continue
+        expected = _opaque_session_key(draft.session)
+        if expected is None or expected == str(identity[0]):
+            continue
+        draft.classification = "conflict"
+        draft.diagnostics.append("codex_session_mismatch")
+        draft.exclusion_causes.append("integrity_conflict")
+
+
+def _opaque_session_key(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if _OPAQUE_SESSION_KEY.fullmatch(value):
+        return value
+    return session_key(value)
+
+
+def _category_evidence(drafts: list[_Draft]) -> list[dict[str, object]]:
+    evidence: list[dict[str, object]] = []
+    for item in sorted(drafts, key=lambda value: (value.run_id, value.attempt_id)):
+        native, normalized = _publication_counters(item)
+        evidence.append(
+            {
+                "attempt_id": item.attempt_id,
+                "run_id": item.run_id,
+                "native": None if native is None else native.model_dump(mode="json"),
+                "normalized": None if normalized is None else normalized.model_dump(mode="json"),
+                "observations": [
+                    {
+                        "observation_id": observation.observation_id,
+                        "payload_sha256": canonical_sha256(
+                            {
+                                "availability": observation.availability,
+                                "capture_complete": observation.capture_complete,
+                                "native": observation.native.model_dump(mode="json"),
+                                "normalization_version": observation.normalization_version,
+                                "observation_id": observation.observation_id,
+                                "schema_version": observation.schema_version,
+                                "normalized": observation.normalized.model_dump(mode="json"),
+                            }
+                        ),
+                        "availability": observation.availability,
+                        "capture_complete": observation.capture_complete,
+                        "native": observation.native.model_dump(mode="json"),
+                        "normalized": observation.normalized.model_dump(mode="json"),
+                    }
+                    for observation in sorted(
+                        item.observations, key=lambda value: value.observation_id
+                    )
+                ],
+            }
+        )
+    return evidence
+
+
+def _publication_counters(
+    item: _Draft,
+) -> tuple[ProviderNativeUsage | None, NormalizedUsage | None]:
+    if item.corrected.total_tokens is None:
+        return None, None
+    if item.revision is not None and item.revision.contribution is not None:
+        contribution = item.revision.contribution
+        if contribution.normalized.total_tokens == item.corrected.total_tokens:
+            return contribution.native, contribution.normalized
+    matching = [
+        observation
+        for observation in item.observations
+        if observation.normalized.total_tokens == item.corrected.total_tokens
+    ]
+    if len(matching) == 1:
+        return matching[0].native, matching[0].normalized
+    if item.provider == "cursor" and item.observation_native is not None:
+        try:
+            native, normalized = normalize_cursor_usage(
+                item.observation_native.model_dump(mode="json")
+            )
+        except ValueError:
+            return None, None
+        if normalized.total_tokens == item.corrected.total_tokens:
+            return native, normalized
+    return None, None
 
 
 def _valid_bound(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= _MAX_BOUND
+
+
+def _valid_digest(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(char in "0123456789abcdef" for char in value)
+    )
+
+
+def _valid_job_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 32
+        and all(char in "0123456789abcdef" for char in value)
+    )
 
 
 def _show(value: int | None) -> str:

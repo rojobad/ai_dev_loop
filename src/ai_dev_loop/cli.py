@@ -524,15 +524,31 @@ def scheduler_usage_backfill_command(
 def scheduler_usage_recalculate_command(
     all_runs: Annotated[
         bool,
-        typer.Option("--all", help="Preview every run in the existing ledger."),
+        typer.Option("--all", help="Select every run in the existing ledger."),
     ] = False,
     check: Annotated[
         bool,
         typer.Option("--check", help="Evaluate a proposal without writing or migrating."),
     ] = False,
+    apply: Annotated[
+        bool,
+        typer.Option("--apply", help="Publish one approved historical proposal."),
+    ] = False,
+    expected_digest: Annotated[
+        str | None,
+        typer.Option("--expected-digest", help="Approved proposal or active publication digest."),
+    ] = None,
+    resume: Annotated[
+        str | None,
+        typer.Option("--resume", help="Continue one existing recalculation job."),
+    ] = None,
+    revert: Annotated[
+        str | None,
+        typer.Option("--revert", help="Withdraw the named active publication revision."),
+    ] = None,
     batch_size: Annotated[
         int,
-        typer.Option("--batch-size", help="Maximum attempts shown in one detail page."),
+        typer.Option("--batch-size", help="Maximum attempts shown or written in one batch."),
     ] = 32,
     offset: Annotated[
         int,
@@ -544,12 +560,16 @@ def scheduler_usage_recalculate_command(
     ] = 100000,
     output: OutputOption = DEFAULT_OUTPUT,
 ) -> None:
-    """Preview historical token recalculation without publishing figures."""
+    """Preview, publish, resume, or revert historical token recalculation."""
 
     def run() -> None:
         request = parse_usage_recalculate_request(
             all_runs=all_runs,
             check=check,
+            apply=apply,
+            resume_job_id=resume,
+            revert=revert,
+            expected_digest=expected_digest,
             batch_size=batch_size,
             offset=offset,
             max_attempts=max_attempts,

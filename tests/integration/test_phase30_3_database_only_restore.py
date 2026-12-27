@@ -719,7 +719,7 @@ def _assert_same_statistics(live: dict[str, object], restored: dict[str, object]
     right = _statistics(restored)
     diffs = _diff_paths(left, right)
     assert diffs == [], "\n".join(diffs[:40])
-    assert live["schema_version"] == restored["schema_version"] == 23
+    assert live["schema_version"] == restored["schema_version"] == 24
 
 
 def _diff_paths(left: object, right: object, prefix: str = "") -> list[str]:
@@ -746,7 +746,7 @@ def _assert_restore_safety(snapshot: dict[str, object], state_home: Path) -> Non
     assert snapshot["opener_calls"] == 0
     assert snapshot["artifact_root_exists"] is False
     assert snapshot["database_sha256_before"] == snapshot["database_sha256_after"]
-    assert snapshot["schema_version_after"] == 23
+    assert snapshot["schema_version_after"] == 24
     review = _mapping(_mapping(snapshot["review_content"])["data"])
     assert review["available"] is False
     assert review["reason"] == "not_recorded"

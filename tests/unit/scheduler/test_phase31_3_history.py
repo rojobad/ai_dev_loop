@@ -100,9 +100,9 @@ def test_h04_request_requires_all_and_check_without_creating_a_ledger(
         assert result.exit_code != 0, args
         assert not db.exists()
         assert not db.parent.exists()
-    with pytest.raises(ValidationError, match="--all and --check"):
+    with pytest.raises(ValidationError, match="exactly one"):
         parse_usage_recalculate_request(all_runs=True, check=False)
-    with pytest.raises(ValidationError, match="not available"):
+    with pytest.raises(ValidationError, match="exactly one"):
         parse_usage_recalculate_request(all_runs=True, check=True, apply=True)
 
 
@@ -142,7 +142,9 @@ def test_h01_empty_schema_23_check_is_read_only(isolated_xdg: Path) -> None:
     assert rendered.exit_code == 0
     assert "--check" in rendered.stdout
     assert "--all" in rendered.stdout
-    assert "--apply" not in rendered.stdout
+    assert "--apply" in rendered.stdout
+    assert "--resume" in rendered.stdout
+    assert "--revert" in rendered.stdout
     text = runner.invoke(
         app, ["scheduler", "usage-recalculate", "--all", "--check", "--output", "text"]
     )
