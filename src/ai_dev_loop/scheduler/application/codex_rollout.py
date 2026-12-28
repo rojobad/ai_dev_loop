@@ -8,7 +8,7 @@ import os
 import re
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -36,6 +36,46 @@ _MAX_RECORDS = 100_000
 _MAX_ENTRIES = 20_000
 _SECONDS = 2.0
 _DIR = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+_UNSAFE_MARKERS = (
+    "unsafe",
+    "public root",
+    "ownership",
+    "invalid session",
+)
+_CORRUPT_MARKERS = (
+    "incomplete",
+    "truncated",
+    "ambiguous JSON",
+    "invalid rollout",
+    "wrong session",
+    "duplicate session",
+    "out of order",
+    "unbound event",
+    "missing total",
+    "missing end identity",
+    "foreign session",
+    "outside window",
+)
+
+
+def classify_rollout_failure(exc: BaseException) -> str:
+    """Map a confined-reader failure to a bounded public diagnostic."""
+    if isinstance(exc, FileNotFoundError):
+        return "codex_rollout_missing"
+    if isinstance(exc, TimeoutError):
+        return "codex_rollout_budget"
+    if isinstance(exc, PermissionError):
+        return "codex_rollout_unsafe"
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in {1, 13}:
+        return "codex_rollout_unsafe"
+    message = str(exc)
+    if any(marker in message for marker in _UNSAFE_MARKERS):
+        return "codex_rollout_unsafe"
+    if any(marker in message for marker in _CORRUPT_MARKERS):
+        return "codex_rollout_corrupt"
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+        return "codex_rollout_corrupt"
+    return "codex_rollout_unverified"
 
 
 def _check(deadline: float) -> None:
@@ -121,22 +161,29 @@ def _prefix(fd: int, deadline: float, size: int, *, allow_tail: bool = False) ->
 
 def _lines(fd: int, prefix: RolloutPrefix, deadline: float) -> Iterator[bytes]:
     digest = hashlib.sha256()
+    remaining = prefix.size
     with os.fdopen(fd, "rb", closefd=False) as stream:
+        stream.seek(0)
         for _ in range(_MAX_RECORDS):
             _check(deadline)
-            line = stream.readline(4 * 1024 * 1024 + 1)
+            if remaining <= 0:
+                break
+            line = stream.readline(min(4 * 1024 * 1024 + 1, remaining))
             if not line:
                 break
             if len(line) > 4 * 1024 * 1024:
                 raise TimeoutError
             digest.update(line)
+            remaining -= len(line)
             if line.endswith(b"\n"):
                 yield line
         else:
-            if stream.read(1):
+            if remaining > 0 and stream.read(1):
                 raise TimeoutError
-    if digest.hexdigest() != prefix.sha256 or os.fstat(fd).st_size != prefix.size:
+    if remaining != 0 or digest.hexdigest() != prefix.sha256:
         raise ValueError("unstable source")
+    if os.fstat(fd).st_size < prefix.size:
+        raise ValueError("truncated prefix")
 
 
 def _verify_source(stack: ExitStack, sid: str, deadline: float, prefix: RolloutPrefix) -> None:
@@ -146,10 +193,60 @@ def _verify_source(stack: ExitStack, sid: str, deadline: float, prefix: RolloutP
     _check(deadline)
 
 
+def _verify_frozen_prefix(
+    stack: ExitStack, sid: str, deadline: float, prefix: RolloutPrefix
+) -> None:
+    verified = _rollout_fd(stack, sid, deadline)
+    if os.fstat(verified).st_size < prefix.size:
+        raise ValueError("truncated prefix")
+    if _prefix(verified, deadline, prefix.size, allow_tail=True) != prefix:
+        raise ValueError("rollout changed")
+    _check(deadline)
+
+
+def _historical_cut(fd: int, deadline: float, size: int, not_after: datetime) -> int:
+    """Return the byte offset of the last complete record at or before the cut."""
+    if size > _MAX_BYTES:
+        raise TimeoutError
+    offset = 0
+    records = 0
+    with os.fdopen(fd, "rb", closefd=False) as stream:
+        stream.seek(0)
+        while offset < size:
+            _check(deadline)
+            line = stream.readline(min(4 * 1024 * 1024 + 1, size - offset))
+            if not line:
+                break
+            if len(line) > 4 * 1024 * 1024:
+                raise TimeoutError
+            if not line.endswith(b"\n"):
+                break
+            records += 1
+            if records > _MAX_RECORDS:
+                raise TimeoutError
+            try:
+                record = json.loads(line, object_pairs_hook=_unique)
+                stamp = record.get("timestamp")
+                at = _instant(stamp) if stamp is not None else None
+            except (ValueError, KeyError, TypeError, RecursionError, json.JSONDecodeError):
+                offset += len(line)
+                continue
+            if at is not None and at > not_after:
+                break
+            offset += len(line)
+    if offset <= 0:
+        raise ValueError("incomplete prefix")
+    return offset
+
+
 def anchor(invocation: dict[str, object], store: SqliteSchedulerStore | None = None) -> None:
     """Freeze the pre-dispatch prefix inside the scheduler's launch intent."""
     sid = invocation.get("reviewer_session_id") or invocation.get("session_id")
     if isinstance(sid, str) and sid:
+        # Record the launch instant before any reader failure. A timestamp
+        # alone does not authenticate the interval; it only preserves the
+        # window when a safe prefix cannot be obtained.
+        invocation["usage_window_start"] = datetime.now(UTC).isoformat()
         try:
             deadline = time.monotonic() + _SECONDS
             prior = None
@@ -217,8 +314,11 @@ def anchor(invocation: dict[str, object], store: SqliteSchedulerStore | None = N
                         invocation["usage_closed_turn"], invocation["usage_closed_value"] = (
                             confirmed
                         )
-        except Exception:
-            return
+                elif incomplete or scan.malformed:
+                    invocation["usage_prefix_error"] = "codex_rollout_corrupt"
+        except Exception as exc:
+            invocation["usage_prefix_error"] = classify_rollout_failure(exc)
+        return
     invocation["usage_window_start"] = datetime.now(UTC).isoformat()
 
 
@@ -487,6 +587,21 @@ def _interval(
                         minimum = value
                     if not old and first_local == previous:
                         first_local = value
+                    if last is None or (last.input_tokens or last.output_tokens):
+                        # Repeated notifications at one endpoint are not a new
+                        # local measurement and cannot prove a zero increment.
+                        current = value
+                        if (
+                            count == 1
+                            and last is not None
+                            and (last.input_tokens or last.output_tokens)
+                        ):
+                            try:
+                                before = _checked_difference(value, last)
+                                minimum = before
+                            except _AttributionGap:
+                                pass
+                        continue
                 if global_update and not measured:
                     advanced_after_global = bool(delta.input_tokens or delta.output_tokens)
                     if not last or not (last.input_tokens or last.output_tokens):
@@ -592,8 +707,13 @@ def capture(
     ambiguous_turn: bool = False,
     stdout_endpoint: ProviderNativeUsage | None = None,
 ) -> dict[str, object]:
-    if not sid or not invocation.get("usage_window_start"):
+    if not sid:
         return {}
+    if not invocation.get("usage_window_start"):
+        error = invocation.get("usage_prefix_error")
+        if isinstance(error, str) and error:
+            return {"usage_rollout_error": error}
+        return {"usage_rollout_error": "codex_rollout_unverified"}
     try:
         deadline = time.monotonic() + _SECONDS
         expected = invocation.get("reviewer_session_id") or invocation.get("session_id")
@@ -601,6 +721,11 @@ def capture(
         if expected:
             if expected != sid:
                 raise ValueError("wrong session")
+            if invocation.get("usage_prefix") is None:
+                error = invocation.get("usage_prefix_error")
+                if isinstance(error, str) and error:
+                    return {"usage_rollout_error": error}
+                return {"usage_rollout_error": "codex_rollout_unverified"}
             prior = RolloutPrefix.model_validate(invocation["usage_prefix"])
         since = _instant(invocation["usage_window_start"])
         end = stop or datetime.now(UTC)
@@ -638,9 +763,26 @@ def capture(
             _verify_source(stack, sid, deadline, prefix)
         if result is None:
             return {"usage_rollout_error": gap}
-        if incomplete or ambiguous_turn or window.malformed:
+        if incomplete or window.malformed:
             # A rejected interval cannot authorize an increment. Its complete,
             # stable records can still refute the session stdout fallback.
+            if isinstance(result, tuple) and has_stdout and result[0] is not None:
+                damaged: dict[str, object] = {
+                    "usage_rollout_base": result[0].model_dump(mode="json"),
+                    "usage_rollout_error": "codex_rollout_corrupt",
+                }
+                return damaged
+            if isinstance(result, RolloutInterval) and stdout_endpoint is not None:
+                if not result.complete:
+                    return {"usage_rollout_error": "codex_rollout_attribution_gap"}
+                try:
+                    merge_snapshot(result.end, stdout_endpoint)
+                except ValueError:
+                    return {"usage_rollout_error": "codex_rollout_conflict"}
+            if ambiguous_turn:
+                return {"usage_rollout_error": "codex_rollout_unverified"}
+            return {"usage_rollout_error": "codex_rollout_corrupt"}
+        if ambiguous_turn:
             if isinstance(result, tuple) and has_stdout and result[0] is not None:
                 return {"usage_rollout_base": result[0].model_dump(mode="json")}
             if isinstance(result, RolloutInterval) and stdout_endpoint is not None:
@@ -662,9 +804,527 @@ def capture(
                 return evidence
             return {"usage_rollout_error": "codex_rollout_unverified"}
         return {"usage_rollout": result.model_dump(mode="json")}
-    except FileNotFoundError:
-        return {}
-    except TimeoutError:
-        return {"usage_rollout_error": "codex_rollout_budget"}
-    except Exception:
-        return {"usage_rollout_error": "codex_rollout_unverified"}
+    except Exception as exc:
+        code = classify_rollout_failure(exc)
+        return {"usage_rollout_error": code}
+
+
+@dataclass(frozen=True)
+class RecoveredTask:
+    """Numeric task frontier recovered from one authenticated rollout prefix."""
+
+    turn_key: str
+    model: str | None
+    start: str
+    stop: str | None
+    closed: bool
+    count: int
+    base: ProviderNativeUsage | None
+    end: ProviderNativeUsage | None
+    first_local: ProviderNativeUsage | None
+    prefix: RolloutPrefix
+    prior: RolloutPrefix | None
+    measured_at: str | None = None
+    last_local: ProviderNativeUsage | None = None
+    first_last: ProviderNativeUsage | None = None
+    local_base: ProviderNativeUsage | None = None
+    global_gap: bool = False
+    trailing_gap: bool = False
+
+
+@dataclass(frozen=True)
+class FrozenSessionRollout:
+    """One confined read of an authenticated session, frozen at a cut."""
+
+    session_key: str
+    prefix: RolloutPrefix | None
+    tasks: tuple[RecoveredTask, ...]
+    diagnostic: str | None = None
+    ambiguous_turns: tuple[str, ...] = ()
+
+
+def freeze_authenticated_rollout(
+    sid: str, *, not_after: datetime | None = None
+) -> FrozenSessionRollout:
+    """Read one ledger-bound session without following links or storing text."""
+    deadline = time.monotonic() + _SECONDS
+    try:
+        with ExitStack() as stack:
+            fd = _rollout_fd(stack, sid, deadline)
+            size = os.fstat(fd).st_size
+            if not_after is not None:
+                size = _historical_cut(fd, deadline, size, not_after)
+            prefix = _prefix(fd, deadline, size, allow_tail=True)
+            incomplete = os.pread(fd, 1, prefix.size - 1) != b"\n" if prefix.size else True
+            tasks, diagnostic, ambiguous_turns = _parse_recovered_tasks(
+                _lines(fd, prefix, deadline), sid=sid, prefix=prefix
+            )
+            _verify_frozen_prefix(stack, sid, deadline, prefix)
+            if incomplete and diagnostic is None:
+                diagnostic = "codex_rollout_corrupt"
+            return FrozenSessionRollout(
+                session_key=session_key(sid),
+                prefix=prefix,
+                tasks=tuple(tasks),
+                diagnostic=diagnostic,
+                ambiguous_turns=ambiguous_turns,
+            )
+    except Exception as exc:
+        return FrozenSessionRollout(
+            session_key=session_key(sid),
+            prefix=None,
+            tasks=(),
+            diagnostic=classify_rollout_failure(exc),
+        )
+
+
+def revalidate_authenticated_rollout(sid: str, prefix: RolloutPrefix) -> str | None:
+    """Return a conflict code when the frozen prefix is no longer intact."""
+    return revalidate_authenticated_prefixes(sid, (prefix,))
+
+
+def revalidate_authenticated_prefixes(sid: str, prefixes: Sequence[RolloutPrefix]) -> str | None:
+    """Validate required prefixes with one confined open and incremental hashes."""
+    failed, conflict = inspect_authenticated_prefixes(sid, prefixes)
+    if conflict:
+        return conflict
+    return "codex_rollout_corrupt" if failed else None
+
+
+def inspect_authenticated_prefixes(
+    sid: str, prefixes: Sequence[RolloutPrefix]
+) -> tuple[tuple[RolloutPrefix, ...], str | None]:
+    """Return the prefixes that no longer match, using one confined session read."""
+    unique = tuple(dict.fromkeys(prefixes))
+    if not unique:
+        return (), None
+    deadline = time.monotonic() + _SECONDS
+    try:
+        with ExitStack() as stack:
+            fd = _rollout_fd(stack, sid, deadline)
+            size = os.fstat(fd).st_size
+            needed = sorted({prefix.size for prefix in unique})
+            if needed[-1] > _MAX_BYTES:
+                raise TimeoutError
+            digest = hashlib.sha256()
+            offset = 0
+            hashes: dict[int, str] = {}
+            failed: list[RolloutPrefix] = []
+            for target in needed:
+                if size < target:
+                    failed.extend(prefix for prefix in unique if prefix.size >= target)
+                    break
+                while offset < target:
+                    _check(deadline)
+                    chunk = os.pread(fd, min(128 * 1024, target - offset), offset)
+                    if not chunk:
+                        failed.extend(prefix for prefix in unique if prefix.size >= target)
+                        break
+                    digest.update(chunk)
+                    offset += len(chunk)
+                else:
+                    hashes[target] = digest.copy().hexdigest()
+                    continue
+                break
+            for prefix in unique:
+                if prefix in failed:
+                    continue
+                if hashes.get(prefix.size) != prefix.sha256:
+                    failed.append(prefix)
+            _check(deadline)
+        return tuple(failed), None
+    except Exception as exc:
+        return (), classify_rollout_failure(exc)
+
+
+def _parse_recovered_tasks(
+    lines: Iterator[bytes], *, sid: str, prefix: RolloutPrefix
+) -> tuple[list[RecoveredTask], str | None, tuple[str, ...]]:
+    del prefix
+    tasks: list[RecoveredTask] = []
+    active: dict[str, object] | None = None
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    current: ProviderNativeUsage | None = None
+    timestamp = None
+    diagnostic = None
+    consumed = bytearray()
+    prior_prefix: RolloutPrefix | None = None
+    global_gap = False
+    ambiguous_gap = False
+    last_closed: RecoveredTask | None = None
+    quarantined: str | None = None
+    for ordinal, line in enumerate(lines, 1):
+        consumed.extend(line)
+        try:
+            record = json.loads(line, object_pairs_hook=_unique)
+            kind = record["type"]
+            payload = record["payload"]
+            if not isinstance(kind, str) or not isinstance(payload, dict):
+                raise ValueError("invalid rollout record")
+            if ordinal == 1:
+                if kind != "session_meta" or payload["id"] != sid:
+                    raise ValueError("wrong session")
+                continue
+            if kind == "session_meta":
+                raise ValueError("duplicate session")
+            if kind not in ("event_msg", "turn_context"):
+                continue
+            event = payload["type"] if kind == "event_msg" else kind
+            if event not in (
+                "task_started",
+                "task_complete",
+                "turn_aborted",
+                "token_count",
+                "turn_context",
+            ):
+                continue
+            at = _instant(record.get("timestamp"))
+            for source in (record, payload):
+                if any(source.get(key, sid) != sid for key in ("session_id", "thread_id")):
+                    raise ValueError("foreign session")
+            if timestamp and at < timestamp:
+                raise ValueError("out of order")
+            timestamp = at
+            task = payload.get("turn_id")
+            if event == "token_count" and payload.get("info") is not None:
+                counters = payload["info"]
+                if not isinstance(counters, dict) or "total_token_usage" not in counters:
+                    raise ValueError("missing total usage")
+        except (ValueError, KeyError, TypeError, RecursionError, json.JSONDecodeError):
+            diagnostic = "codex_rollout_corrupt"
+            break
+        if event == "task_started":
+            if quarantined is not None and task != quarantined:
+                quarantined = None
+            if quarantined is not None:
+                diagnostic = "codex_rollout_ambiguous"
+                continue
+            if active is not None:
+                if not isinstance(task, str) or not task:
+                    diagnostic = "codex_rollout_ambiguous"
+                    break
+                if task in seen:
+                    diagnostic = "codex_rollout_ambiguous"
+                    duplicates.add(session_key(str(active["turn"])))
+                    duplicates.add(session_key(task))
+                    quarantined = task
+                    active = None
+                    current = None
+                    global_gap = True
+                    ambiguous_gap = True
+                    last_closed = None
+                    continue
+                prefix_end = len(consumed) - len(line)
+                finished = _recovered_task_from_active(
+                    active,
+                    prefix=_consumed_prefix(consumed[:prefix_end]),
+                    prior=prior_prefix,
+                    stop=None,
+                    closed=False,
+                )
+                tasks.append(finished)
+                prior_prefix = finished.prefix
+                active = None
+            if not isinstance(task, str) or not task:
+                diagnostic = "codex_rollout_ambiguous"
+                break
+            if task in seen:
+                diagnostic = "codex_rollout_ambiguous"
+                duplicates.add(session_key(task))
+                quarantined = task
+                current = None
+                global_gap = True
+                ambiguous_gap = True
+                last_closed = None
+                continue
+            seen.add(task)
+            last_closed = None
+            active = {
+                "turn": task,
+                "model": None,
+                "start": at.isoformat(),
+                "count": 0,
+                "base": current,
+                "end": current,
+                "first_local": None,
+                "last_local": None,
+                "first_last": None,
+                "local_base": None,
+                "measured_at": None,
+                "global_gap": global_gap,
+                "ambiguous_gap": ambiguous_gap,
+            }
+            global_gap = False
+            ambiguous_gap = False
+            continue
+        if quarantined is not None:
+            diagnostic = "codex_rollout_ambiguous"
+            if event in ("task_complete", "turn_aborted") and task == quarantined:
+                quarantined = None
+            continue
+        if event == "turn_context":
+            if active is None or (task is not None and task != active["turn"]):
+                diagnostic = "codex_rollout_ambiguous"
+                break
+            model = payload.get("model")
+            if isinstance(model, str) and model:
+                if active["model"] not in (None, model):
+                    diagnostic = "codex_rollout_ambiguous"
+                    break
+                active["model"] = model
+            continue
+        if active is None:
+            if event == "token_count" and payload.get("info") is not None:
+                try:
+                    info = payload["info"]
+                    value = _usage(info["total_token_usage"])
+                    last = (
+                        _usage(info["last_token_usage"])
+                        if info.get("last_token_usage") is not None
+                        else None
+                    )
+                    if current is not None:
+                        same_totals = (
+                            current.input_tokens == value.input_tokens
+                            and current.output_tokens == value.output_tokens
+                            and current.total_tokens == value.total_tokens
+                        )
+                        if same_totals:
+                            value = merge_snapshot(current, value)
+                        delta = _checked_difference(value, current)
+                        if last and (delta.input_tokens or delta.output_tokens):
+                            _checked_difference(delta, last)
+                        if (
+                            not (delta.input_tokens or delta.output_tokens)
+                            and last
+                            and (last.input_tokens or last.output_tokens)
+                        ):
+                            current = value
+                            continue
+                        if delta.input_tokens or delta.output_tokens:
+                            global_gap = True
+                            if last_closed is not None:
+                                last_closed = _replace_task_flag(last_closed, trailing_gap=True)
+                                if tasks and tasks[-1].turn_key == last_closed.turn_key:
+                                    tasks[-1] = last_closed
+                    elif current is None:
+                        positive = bool(
+                            (value.input_tokens or value.output_tokens)
+                            or (last and (last.input_tokens or last.output_tokens))
+                        )
+                        if last and (last.input_tokens or last.output_tokens):
+                            _checked_difference(value, last)
+                        if last_closed is not None and positive:
+                            global_gap = True
+                            last_closed = _replace_task_flag(last_closed, trailing_gap=True)
+                            if tasks and tasks[-1].turn_key == last_closed.turn_key:
+                                tasks[-1] = last_closed
+                        elif last_closed is None and positive:
+                            global_gap = True
+                        elif last_closed is None:
+                            global_gap = False
+                    current = value
+                except (ValueError, _AttributionGap):
+                    diagnostic = "codex_rollout_attribution_gap"
+                    break
+            continue
+        if task is not None and task != active["turn"]:
+            diagnostic = "codex_rollout_ambiguous"
+            break
+        if event == "token_count" and payload.get("info") is not None:
+            try:
+                info = payload["info"]
+                value = _usage(info["total_token_usage"])
+                last = (
+                    _usage(info["last_token_usage"])
+                    if info.get("last_token_usage") is not None
+                    else None
+                )
+                previous = active["end"] if isinstance(active["end"], ProviderNativeUsage) else None
+                if previous is None and isinstance(active["base"], ProviderNativeUsage):
+                    previous = active["base"]
+                if previous is None and current is not None:
+                    previous = current
+                if previous is not None:
+                    same_totals = (
+                        previous.input_tokens == value.input_tokens
+                        and previous.output_tokens == value.output_tokens
+                        and previous.total_tokens == value.total_tokens
+                    )
+                    if same_totals:
+                        value = merge_snapshot(previous, value)
+                    if same_totals and active.get("count") and last is None:
+                        # Merge compatible optional categories, then ignore the
+                        # repeat as a new local measurement.
+                        active["end"] = value
+                        if active.get("count") == 1:
+                            active["first_local"] = value
+                            _refresh_derived_local_base(active, value)
+                        current = value
+                        continue
+                    delta = _checked_difference(value, previous)
+                    if last and (delta.input_tokens or delta.output_tokens):
+                        _checked_difference(delta, last)
+                    if (
+                        not (delta.input_tokens or delta.output_tokens)
+                        and last
+                        and (last.input_tokens or last.output_tokens)
+                    ):
+                        # Repeated quota notification carries the previous last usage.
+                        active["end"] = value
+                        if active.get("count") == 1:
+                            active["first_local"] = value
+                            if last is not None:
+                                active["last_local"] = last
+                                active["first_last"] = last
+                            _refresh_derived_local_base(active, value)
+                        current = value
+                        continue
+                    if (
+                        active.get("global_gap")
+                        and not active.get("ambiguous_gap")
+                        and last
+                        and (last.input_tokens or last.output_tokens)
+                        and not active.get("count")
+                    ):
+                        active["base"] = _checked_difference(value, last)
+                        active["last_local"] = last
+                        active["local_base"] = active["base"]
+                elif last and (last.input_tokens or last.output_tokens):
+                    _checked_difference(value, last)
+                    active["last_local"] = last
+                    if not active.get("count"):
+                        active["local_base"] = _checked_difference(value, last)
+            except (ValueError, _AttributionGap):
+                diagnostic = "codex_rollout_attribution_gap"
+                break
+            count = active["count"]
+            active["count"] = (count if isinstance(count, int) else 0) + 1
+            if active["count"] == 1:
+                active["first_local"] = value
+                if last is not None and (last.input_tokens or last.output_tokens):
+                    active["first_last"] = last
+                    try:
+                        active["local_base"] = _checked_difference(value, last)
+                    except (ValueError, _AttributionGap):
+                        diagnostic = "codex_rollout_attribution_gap"
+                        break
+            elif active.get("count") != 1 and isinstance(
+                active.get("first_local"), ProviderNativeUsage
+            ):
+                if active.get("ambiguous_gap") or active.get("local_base") is None:
+                    # After an ambiguous span, keep the independent in-task
+                    # checkpoint. A later last-usage event does not shrink it.
+                    active["local_base"] = active["first_local"]
+            if last is not None:
+                active["last_local"] = last
+            active["end"] = value
+            active["measured_at"] = at.isoformat()
+            current = value
+            continue
+        if event in ("task_complete", "turn_aborted"):
+            if task != active["turn"]:
+                diagnostic = "codex_rollout_ambiguous"
+                break
+            finished = _recovered_task_from_active(
+                active,
+                prefix=_consumed_prefix(consumed),
+                prior=prior_prefix,
+                stop=at.isoformat(),
+                closed=event == "task_complete",
+            )
+            tasks.append(finished)
+            prior_prefix = finished.prefix
+            last_closed = finished
+            active = None
+    if active is not None and diagnostic is None:
+        tasks.append(
+            _recovered_task_from_active(
+                active,
+                prefix=_consumed_prefix(consumed),
+                prior=prior_prefix,
+                stop=None,
+                closed=False,
+            )
+        )
+    if duplicates:
+        tasks = [task for task in tasks if task.turn_key not in duplicates]
+    return tasks, diagnostic, tuple(sorted(duplicates))
+
+
+def _refresh_derived_local_base(active: dict[str, object], end: ProviderNativeUsage) -> None:
+    last = active.get("first_last") or active.get("last_local")
+    if not isinstance(last, ProviderNativeUsage):
+        return
+    if not (last.input_tokens or last.output_tokens):
+        return
+    try:
+        active["local_base"] = _checked_difference(end, last)
+    except _AttributionGap:
+        return
+
+
+def _recovered_task_from_active(
+    active: dict[str, object],
+    *,
+    prefix: RolloutPrefix,
+    prior: RolloutPrefix | None,
+    stop: str | None,
+    closed: bool,
+) -> RecoveredTask:
+    return RecoveredTask(
+        turn_key=session_key(str(active["turn"])),
+        model=active["model"] if isinstance(active["model"], str) else None,
+        start=str(active["start"]),
+        stop=stop,
+        closed=closed,
+        count=active["count"] if isinstance(active["count"], int) else 0,
+        base=active["base"] if isinstance(active["base"], ProviderNativeUsage) else None,
+        end=active["end"] if isinstance(active["end"], ProviderNativeUsage) else None,
+        first_local=active["first_local"]
+        if isinstance(active["first_local"], ProviderNativeUsage)
+        else None,
+        prefix=prefix,
+        prior=prior,
+        measured_at=active["measured_at"] if isinstance(active["measured_at"], str) else None,
+        last_local=active["last_local"]
+        if isinstance(active["last_local"], ProviderNativeUsage)
+        else None,
+        first_last=active["first_last"]
+        if isinstance(active["first_last"], ProviderNativeUsage)
+        else None,
+        local_base=active["local_base"]
+        if isinstance(active["local_base"], ProviderNativeUsage)
+        else None,
+        global_gap=bool(active.get("global_gap")),
+        trailing_gap=False,
+    )
+
+
+def _replace_task_flag(task: RecoveredTask, *, trailing_gap: bool) -> RecoveredTask:
+    return RecoveredTask(
+        turn_key=task.turn_key,
+        model=task.model,
+        start=task.start,
+        stop=task.stop,
+        closed=task.closed,
+        count=task.count,
+        base=task.base,
+        end=task.end,
+        first_local=task.first_local,
+        prefix=task.prefix,
+        prior=task.prior,
+        measured_at=task.measured_at,
+        last_local=task.last_local,
+        first_last=task.first_last,
+        local_base=task.local_base,
+        global_gap=task.global_gap,
+        trailing_gap=trailing_gap,
+    )
+
+
+def _consumed_prefix(consumed: bytearray | bytes) -> RolloutPrefix:
+    if not consumed:
+        raise ValueError("incomplete prefix")
+    return RolloutPrefix(size=len(consumed), sha256=hashlib.sha256(consumed).hexdigest())

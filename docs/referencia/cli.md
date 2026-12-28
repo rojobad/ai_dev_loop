@@ -373,9 +373,11 @@ ai_dev_loop scheduler usage-backfill (--all | --run-id ID | --project-name NAME)
     (--check | --apply) [--batch-size N] [--max-attempts N] [--resume JOB_ID]
     [--output text|json]
 ai_dev_loop scheduler usage-recalculate --all --check
-    [--batch-size N] [--offset N] [--max-attempts N] [--output text|json]
+    [--include-codex-rollouts] [--batch-size N] [--offset N] [--max-attempts N]
+    [--output text|json]
 ai_dev_loop scheduler usage-recalculate --all --apply --expected-digest SHA256
-    [--batch-size N] [--max-attempts N] [--output text|json]
+    [--include-codex-rollouts] [--batch-size N] [--max-attempts N]
+    [--output text|json]
 ai_dev_loop scheduler usage-recalculate --resume JOB_ID
     [--batch-size N] [--max-attempts N] [--output text|json]
 ai_dev_loop scheduler usage-recalculate --revert REVISION --expected-digest SHA256
@@ -574,7 +576,19 @@ intento, qué cifra se puede corregir, qué evidencia falta y qué importes
 deben permanecer separados. `--check` no migra, no escribe, no crea
 directorios y no abre el SDK. Un ledger en esquema 23 sigue siendo
 legible para esa vista previa. `usage-backfill --check` sigue sin
-consultar fuentes para hechos ya comprometidos.
+consultar fuentes para hechos ya comprometidos. Sin
+`--include-codex-rollouts` la vista previa conserva el algoritmo
+`history-recalculate-v1` y no abre árboles de sesión de Codex.
+`--include-codex-rollouts` autoriza la lectura confinada de las
+sesiones autenticadas del ledger para recuperar incrementos
+demostrables, también en fallos y sucesores. Esa propuesta usa
+`history-recalculate-codex-rollouts-v1`. `--apply` exige la misma
+opción y el digest de esa propuesta. `--resume` conserva la selección
+congelada del trabajo. `--revert` no reabre sesiones. El texto y el
+JSON muestran el original, el incremento ya probado, el recuperado,
+los desconocidos y los motivos. Una raíz o un archivo con escritura
+de grupo, un enlace o un prefijo alterado deja el hueco inexplicado
+como cifra y no cambia permisos.
 
 La publicación histórica usa modos exclusivos. `--all --apply
 --expected-digest SHA256` exige la huella de una propuesta apta,
@@ -754,7 +768,8 @@ cuentan por existencia de intentos, no por haberlos visitado. Una deuda
 o un pendiente de liquidación permanece visible aunque sobrevivan
 contadores. El prerrequisito de lectura es una base checkpointed: un WAL
 no vacío detiene la consulta sin abrir SQLite. El recibo de texto y el JSON incluyen la
-versión `history-recalculate-v1`, las huellas de entrada y de propuesta,
+versión `history-recalculate-v1` o
+`history-recalculate-codex-rollouts-v1`, las huellas de entrada y de propuesta,
 la revisión base, el resumen, el detalle paginado y si el inventario está
 completo. El texto expone las mismas categorías numéricas, diagnósticos,
 atribución, publishers, exclusiones y subtotales que el JSON, incluidos

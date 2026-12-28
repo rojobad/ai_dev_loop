@@ -25,7 +25,9 @@
   ],
   "properties": {
     "schema_version": { "const": 1 },
-    "algorithm_version": { "const": "history-recalculate-v1" },
+    "algorithm_version": {
+      "enum": ["history-recalculate-v1", "history-recalculate-codex-rollouts-v1"]
+    },
     "mode": { "enum": ["apply", "resume", "revert"] },
     "scope": { "const": "all" },
     "job_id": { "type": ["string", "null"] },

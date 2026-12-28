@@ -18,6 +18,10 @@ from ai_dev_loop.scheduler.domain.token_usage import (
 from ai_dev_loop.scheduler.domain.usage_facts import canonical_sha256
 
 HISTORY_RECALCULATE_VERSION: Literal["history-recalculate-v1"] = "history-recalculate-v1"
+CODEX_ROLLOUT_RECALCULATE_VERSION: Literal["history-recalculate-codex-rollouts-v1"] = (
+    "history-recalculate-codex-rollouts-v1"
+)
+RecalculateAlgorithm = Literal["history-recalculate-v1", "history-recalculate-codex-rollouts-v1"]
 CURSOR_CLI_CACHE_SEMANTICS_PROVEN = False
 _CLI_COUNTERS = ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens")
 _SESSION_ID_MARKERS = ("session_id", "thread_id", "reviewer_session_id")
@@ -29,6 +33,11 @@ _ALLOWED_ROLLOUT_ERRORS = frozenset(
         "codex_rollout_global_gap",
         "codex_rollout_attribution_gap",
         "codex_rollout_conflict",
+        "codex_rollout_missing",
+        "codex_rollout_unsafe",
+        "codex_rollout_corrupt",
+        "codex_rollout_ambiguous",
+        "codex_rollout_recovered",
     }
 )
 
@@ -73,6 +82,8 @@ class RecalculateAttempt(_PreviewModel):
     observed_cumulative: UsageAmount
     corrected: UsageAmount
     excluded: UsageAmount
+    proven: UsageAmount | None = Field(None, exclude_if=lambda value: value is None)
+    recovered: UsageAmount | None = Field(None, exclude_if=lambda value: value is None)
     exclusion_causes: tuple[str, ...] = ()
     missing_evidence: tuple[str, ...] = ()
     diagnostics: tuple[str, ...] = ()
@@ -116,7 +127,7 @@ class RecalculateSummary(_PreviewModel):
 
 class RecalculateReceipt(_PreviewModel):
     schema_version: Literal[1] = 1
-    algorithm_version: Literal["history-recalculate-v1"] = HISTORY_RECALCULATE_VERSION
+    algorithm_version: RecalculateAlgorithm = HISTORY_RECALCULATE_VERSION
     mode: Literal["check"] = "check"
     scope: Literal["all"] = "all"
     base_schema_version: StrictInt = Field(ge=0)
@@ -185,6 +196,8 @@ class CodexJsonlInspection:
         "mixed_scopes",
         "truncated_tail",
         "started",
+        "turn_id",
+        "turn_conflict",
     )
 
     def __init__(
@@ -196,6 +209,8 @@ class CodexJsonlInspection:
         scopes: frozenset[str],
         truncated_tail: bool,
         started: int,
+        turn_id: str | None = None,
+        turn_conflict: bool = False,
     ) -> None:
         self.parsed = parsed
         self.ordinal = ordinal
@@ -204,6 +219,8 @@ class CodexJsonlInspection:
         self.mixed_scopes = len(scopes) > 1
         self.truncated_tail = truncated_tail
         self.started = started
+        self.turn_id = turn_id
+        self.turn_conflict = turn_conflict
 
 
 def inspect_codex_jsonl(text: str, session_id: str | None = None) -> CodexJsonlInspection:
@@ -212,9 +229,24 @@ def inspect_codex_jsonl(text: str, session_id: str | None = None) -> CodexJsonlI
     parsed: list[tuple[int, ProviderNativeUsage, NormalizedUsage]] = []
     ordinal = 0
     started = 0
+    turn_id = None
+    turn_conflict = False
     scopes: set[str] = set()
     identity_ok = True
     truncated_tail = False
+
+    def _bind_turn(raw_turn: object) -> None:
+        nonlocal turn_id, turn_conflict
+        if not isinstance(raw_turn, str) or not raw_turn:
+            return
+        if turn_id is None:
+            if not turn_conflict:
+                turn_id = raw_turn
+            return
+        if turn_id != raw_turn:
+            turn_conflict = True
+            turn_id = None
+
     for line in text.splitlines():
         try:
             event = json.loads(line)
@@ -229,9 +261,16 @@ def inspect_codex_jsonl(text: str, session_id: str | None = None) -> CodexJsonlI
                 identity_ok &= thread == session_id
             elif isinstance(thread, str) and thread:
                 identity_ok &= True
-        if event.get("type") == "turn.started":
+        event_type = event.get("type")
+        if event_type == "turn.started":
             started += 1
-        if event.get("type") != "turn.completed":
+            if started > 1:
+                turn_conflict = True
+                turn_id = None
+            _bind_turn(event.get("turn_id"))
+        if event_type in {"turn.completed", "turn.failed"}:
+            _bind_turn(event.get("turn_id"))
+        if event_type != "turn.completed":
             continue
         scope = event.get("usage_scope", "session")
         scopes.add(scope if scope in ("session", "turn") else "unverified")
@@ -243,6 +282,8 @@ def inspect_codex_jsonl(text: str, session_id: str | None = None) -> CodexJsonlI
         except Exception:
             continue
         parsed.append((ordinal, native, normalized))
+    if turn_conflict:
+        turn_id = None
     return CodexJsonlInspection(
         parsed,
         ordinal,
@@ -250,6 +291,8 @@ def inspect_codex_jsonl(text: str, session_id: str | None = None) -> CodexJsonlI
         scopes=frozenset(scopes),
         truncated_tail=truncated_tail,
         started=started,
+        turn_id=turn_id,
+        turn_conflict=turn_conflict,
     )
 
 
@@ -377,9 +420,11 @@ def fingerprint(payload: object) -> str:
     return canonical_sha256(payload)
 
 
-def input_fingerprint(payload: object) -> str:
-    return fingerprint({"algorithm_version": HISTORY_RECALCULATE_VERSION, "input": payload})
+def input_fingerprint(payload: object, algorithm_version: str = HISTORY_RECALCULATE_VERSION) -> str:
+    return fingerprint({"algorithm_version": algorithm_version, "input": payload})
 
 
-def proposal_fingerprint(payload: object) -> str:
-    return fingerprint({"algorithm_version": HISTORY_RECALCULATE_VERSION, "proposal": payload})
+def proposal_fingerprint(
+    payload: object, algorithm_version: str = HISTORY_RECALCULATE_VERSION
+) -> str:
+    return fingerprint({"algorithm_version": algorithm_version, "proposal": payload})

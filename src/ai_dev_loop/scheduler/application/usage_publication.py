@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -88,12 +89,19 @@ def _apply_or_resume(
     barrier: str | None,
 ) -> PublicationReceipt:
     readonly = _open_admitted(database)
+    request = _frozen_resume_selection(readonly, request)
     preview: RecalculateReceipt | None = None
     captured: tuple[int, str | None] | None = None
     if request.mode == "apply":
         if request.expected_digest is None:
             raise AppValidationError("usage recalculate apply requires --expected-digest")
-        durable = _durable_apply_retry(readonly, request.expected_digest, mode="apply")
+        _require_apply_algorithm(readonly, request)
+        durable = _durable_apply_retry(
+            readonly,
+            request.expected_digest,
+            mode="apply",
+            algorithm_version=_requested_algorithm(request),
+        )
         if durable is not None:
             return durable
         preview = _full_preview(readonly, artifacts, request)
@@ -116,7 +124,12 @@ def _apply_or_resume(
     try:
         if request.mode == "apply":
             assert preview is not None and captured is not None
-            durable = _durable_apply_retry(store, preview.proposal_digest, mode="apply")
+            durable = _durable_apply_retry(
+                store,
+                preview.proposal_digest,
+                mode="apply",
+                algorithm_version=preview.algorithm_version,
+            )
             if durable is not None:
                 return durable
             _maybe_barrier(store, "before_job_create")
@@ -252,6 +265,10 @@ def _revert(
         )
         receipt = PublicationReceipt(
             mode="revert",
+            algorithm_version=cast(
+                Literal["history-recalculate-v1", "history-recalculate-codex-rollouts-v1"],
+                str(version_row["algorithm_version"]),
+            ),
             job_status="completed",
             revision_id=restore,
             previous_revision_id=current,
@@ -298,6 +315,7 @@ def _full_preview(
         batch_size=request.max_attempts,
         offset=0,
         max_attempts=request.max_attempts,
+        include_codex_rollouts=request.include_codex_rollouts,
     )
     return evaluate_usage_recalculate(store, artifacts, evaluation)
 
@@ -367,8 +385,74 @@ def _authenticate_publication_base(store: SqliteSchedulerStore) -> None:
         authenticate_publication_selection(conn)
 
 
+def _requested_algorithm(request: UsageRecalculateRequest) -> str:
+    return (
+        "history-recalculate-codex-rollouts-v1"
+        if request.include_codex_rollouts
+        else "history-recalculate-v1"
+    )
+
+
+def _require_apply_algorithm(store: SqliteSchedulerStore, request: UsageRecalculateRequest) -> None:
+    expected = request.expected_digest
+    if expected is None:
+        return
+    algorithm = _requested_algorithm(request)
+    with store.begin_read() as conn:
+        rows = conn.execute(
+            """
+            SELECT algorithm_version, status
+            FROM scheduler_usage_recalculate_jobs
+            WHERE expected_digest = ? OR proposal_digest = ?
+            ORDER BY created_at DESC
+            """,
+            (expected, expected),
+        ).fetchall()
+        receipts = conn.execute(
+            """
+            SELECT payload FROM scheduler_usage_publication_receipts
+            WHERE proposal_digest = ? AND action = 'publish'
+            """,
+            (expected,),
+        ).fetchall()
+    for row in rows:
+        if str(row["algorithm_version"]) != algorithm:
+            raise SchedulerEngineError(
+                SchedulerEngineErrorKind.CONFLICT,
+                "usage recalculate apply algorithm does not match the approved proposal",
+            )
+    for receipt in receipts:
+        try:
+            payload = json.loads(str(receipt["payload"]))
+        except json.JSONDecodeError as exc:
+            raise SchedulerEngineError(
+                SchedulerEngineErrorKind.CORRUPTION,
+                "usage publication receipt is invalid",
+            ) from exc
+        if not isinstance(payload, dict):
+            raise SchedulerEngineError(
+                SchedulerEngineErrorKind.CORRUPTION,
+                "usage publication receipt is invalid",
+            )
+        stored = payload.get("algorithm_version")
+        if stored is not None and not isinstance(stored, str):
+            raise SchedulerEngineError(
+                SchedulerEngineErrorKind.CORRUPTION,
+                "usage publication receipt is invalid",
+            )
+        if stored not in {None, algorithm}:
+            raise SchedulerEngineError(
+                SchedulerEngineErrorKind.CONFLICT,
+                "usage recalculate apply algorithm does not match the stored receipt",
+            )
+
+
 def _durable_apply_retry(
-    store: SqliteSchedulerStore, proposal_digest: str, *, mode: Literal["apply", "resume"]
+    store: SqliteSchedulerStore,
+    proposal_digest: str,
+    *,
+    mode: Literal["apply", "resume"],
+    algorithm_version: str,
 ) -> PublicationReceipt | None:
     with store.begin_read() as conn:
         job = conn.execute(
@@ -393,6 +477,11 @@ def _durable_apply_retry(
             raise SchedulerEngineError(
                 SchedulerEngineErrorKind.CORRUPTION,
                 "usage publication receipt is invalid",
+            )
+        if str(job["algorithm_version"]) != algorithm_version:
+            raise SchedulerEngineError(
+                SchedulerEngineErrorKind.CONFLICT,
+                "usage recalculate apply algorithm does not match the approved proposal",
             )
         return _frozen_transition_receipt(conn, job=job, receipt=receipt, mode=mode)
 
@@ -500,7 +589,10 @@ def _frozen_transition_receipt(
         or payload.get("fit_to_publish") is not True
         or payload.get("inventory_complete") is not True
         or payload.get("schema_version") != 1
-        or payload.get("algorithm_version") != "history-recalculate-v1"
+        or not isinstance(payload.get("algorithm_version"), str)
+        or payload.get("algorithm_version")
+        not in {"history-recalculate-v1", "history-recalculate-codex-rollouts-v1"}
+        or payload.get("algorithm_version") != str(job["algorithm_version"])
         or payload.get("scope") != "all"
     ):
         raise SchedulerEngineError(
@@ -544,6 +636,7 @@ def _frozen_transition_receipt(
         or str(job["attempt_set_digest"]) != str(version["attempt_set_digest"])
         or str(job["expected_digest"]) != str(version["proposal_digest"])
         or str(job["algorithm_version"]) != str(version["algorithm_version"])
+        or str(version["algorithm_version"]) != str(payload.get("algorithm_version"))
         or str(job["job_id"]) != (None if receipt["job_id"] is None else str(receipt["job_id"]))
         or not _same_revision(_optional_text(job["selection_revision"]), version_previous)
         or int(receipt["generation"]) != int(job["selection_generation"]) + 1
@@ -562,6 +655,10 @@ def _frozen_transition_receipt(
     effective = current == revision_id
     return PublicationReceipt(
         mode=mode,
+        algorithm_version=cast(
+            Literal["history-recalculate-v1", "history-recalculate-codex-rollouts-v1"],
+            str(job["algorithm_version"]),
+        ),
         job_id=str(job["job_id"]),
         job_status="completed",
         revision_id=revision_id,
@@ -577,6 +674,22 @@ def _frozen_transition_receipt(
         fit_to_publish=True,
         inventory_complete=True,
     )
+
+
+def _frozen_resume_selection(
+    store: SqliteSchedulerStore, request: UsageRecalculateRequest
+) -> UsageRecalculateRequest:
+    if request.mode != "resume" or request.resume_job_id is None:
+        return request
+    with store.begin_read() as conn:
+        job = _job_row(conn, request.resume_job_id)
+    frozen = str(job["algorithm_version"]) == "history-recalculate-codex-rollouts-v1"
+    if request.include_codex_rollouts and request.include_codex_rollouts != frozen:
+        raise SchedulerEngineError(
+            SchedulerEngineErrorKind.CONFLICT,
+            "usage recalculate --resume cannot change the original proposal",
+        )
+    return replace(request, include_codex_rollouts=frozen)
 
 
 def _admit_resume(store: SqliteSchedulerStore, request: UsageRecalculateRequest) -> None:
@@ -602,7 +715,7 @@ def _prepare_job(
     captured: tuple[int, str | None],
 ) -> tuple[str, str]:
     now_text = encode_utc_instant(moment)
-    digest = attempt_set_digest(preview.attempts)
+    digest = attempt_set_digest(preview.attempts, preview.algorithm_version)
     with store.begin_immediate() as conn:
         active = _active_row(conn)
         generation = int(active["generation"])
@@ -793,7 +906,7 @@ def _job_matches_preview(
     preview: RecalculateReceipt,
     request: UsageRecalculateRequest,
 ) -> bool:
-    digest = attempt_set_digest(preview.attempts)
+    digest = attempt_set_digest(preview.attempts, preview.algorithm_version)
     expected = (
         preview.proposal_digest if request.expected_digest is None else request.expected_digest
     )
@@ -1092,7 +1205,7 @@ def _activate_publication(
             ):
                 concurrent_lost = True
         records: list[dict[str, object]] = []
-        digest = attempt_set_digest(preview.attempts)
+        digest = attempt_set_digest(preview.attempts, preview.algorithm_version)
         previous = selection
         revision_id = ""
         if not concurrent_lost:
@@ -1113,6 +1226,7 @@ def _activate_publication(
                 previous_revision_id=previous or HISTORICAL_REVISION,
                 membership_digest=membership,
                 payload_digest=canonical_sha256(version_payload),
+                algorithm_version=preview.algorithm_version,
             )
             existing_version = conn.execute(
                 "SELECT revision_id FROM scheduler_usage_publication_versions WHERE revision_id = ?",
@@ -1189,6 +1303,7 @@ def _activate_publication(
             )
             receipt = PublicationReceipt(
                 mode=cast(Literal["apply", "resume"], request.mode),
+                algorithm_version=preview.algorithm_version,
                 job_id=job_id,
                 job_status="completed",
                 revision_id=revision_id,
@@ -1256,6 +1371,7 @@ def _full_preview_locked(
         batch_size=request.max_attempts,
         offset=0,
         max_attempts=request.max_attempts,
+        include_codex_rollouts=request.include_codex_rollouts,
     )
     return _evaluate(store, conn, artifacts, evaluation)
 
@@ -1761,6 +1877,7 @@ def _job_receipt(
 ) -> PublicationReceipt:
     return PublicationReceipt(
         mode="apply",
+        algorithm_version=preview.algorithm_version,
         job_id=str(job["job_id"]),
         job_status=cast(Literal["running", "completed", "stopped", "conflict"], str(job["status"])),
         proposal_digest=preview.proposal_digest,

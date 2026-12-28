@@ -54,6 +54,7 @@ if ("IMPLEMENTER" if is_implementer else "REVIEW")==os.environ["ROLLOUT_ROLE"]:
         print(json.dumps(dict(type="turn.started")),flush=True)
     new=not path.exists()
     with path.open("a") as out:
+        stamps = []
         def emit(kind,**data):
             if counter==1 and os.environ.get("SILENT_FAILURE"):
                 return
@@ -62,16 +63,38 @@ if ("IMPLEMENTER" if is_implementer else "REVIEW")==os.environ["ROLLOUT_ROLE"]:
                     data=dict(type="token_count",info=dict(total_token_usage=dict(input_tokens=130,output_tokens=0,total_tokens=130)))
                 else:
                     return
-            print(json.dumps(dict(type=kind,payload=data,timestamp=datetime.now(UTC).isoformat())),file=out)
+            stamp=os.environ.get("ROLLOUT_TIMESTAMP") or datetime.now(UTC).isoformat()
+            if counter==0 and os.environ.get("BOOTSTRAP_ROLLOUT_TIMESTAMP"):
+                stamp=os.environ["BOOTSTRAP_ROLLOUT_TIMESTAMP"]
+            stamps[:] = [stamp]
+            print(json.dumps(dict(type=kind,payload=data,timestamp=stamp)),file=out)
         if counter and os.environ.get("BAD_SUFFIX"):
             out.write(os.environ["BAD_SUFFIX"])
         if new:
             emit("session_meta",id=sid)
+        if counter==0 and os.environ.get("FOREIGN_BEFORE_BOOTSTRAP"):
+            emit("event_msg",type="task_started",turn_id="foreign")
+            emit("turn_context",turn_id="foreign",model="unrelated")
+            emit("event_msg",type="token_count",info=dict(total_token_usage=dict(input_tokens=60,output_tokens=0,total_tokens=60)))
+            emit("event_msg",type="task_complete",turn_id="foreign")
+        if counter==0 and os.environ.get("UNMEASURED_FOREIGN_BEFORE_BOOTSTRAP"):
+            emit("event_msg",type="task_started",turn_id="foreign")
+            emit("turn_context",turn_id="foreign",model="unrelated")
+            emit("event_msg",type="task_complete",turn_id="foreign")
+        if counter==0 and os.environ.get("GLOBAL_BEFORE_BOOTSTRAP"):
+            info=dict(total_token_usage=dict(input_tokens=60,output_tokens=0,total_tokens=60))
+            if os.environ.get("GLOBAL_BEFORE_BOOTSTRAP_LAST"):
+                info["last_token_usage"]=dict(input_tokens=60,output_tokens=0,total_tokens=60)
+            emit("event_msg",type="token_count",info=info)
         if value==140 and (os.environ.get("FOREIGN_TASK") or os.environ.get("FOREIGN_MODEL")):
             emit("event_msg",type="task_started",turn_id="foreign")
             if os.environ.get("FOREIGN_MODEL"):
                 emit("turn_context",turn_id="foreign",model="unrelated")
             emit("event_msg",type="token_count",info=dict(total_token_usage=dict(input_tokens=130,output_tokens=0,total_tokens=130)))
+            emit("event_msg",type="task_complete",turn_id="foreign")
+        if value==140 and os.environ.get("COUNTERLESS_FOREIGN_BEFORE"):
+            emit("event_msg",type="task_started",turn_id="foreign")
+            emit("turn_context",turn_id="foreign",model="unrelated")
             emit("event_msg",type="task_complete",turn_id="foreign")
         if value==140 and os.environ.get("QUOTA_OPTIONAL"):
             for snapshot in json.loads(os.environ["QUOTA_OPTIONAL"]):
@@ -90,28 +113,52 @@ if ("IMPLEMENTER" if is_implementer else "REVIEW")==os.environ["ROLLOUT_ROLE"]:
         if os.environ.get("GLOBAL_GAP"):
             emit("event_msg",type="token_count",info=dict(total_token_usage=dict(input_tokens=130,output_tokens=0,total_tokens=130)))
         emit("event_msg",type="task_started",turn_id=turn)
-        emit("turn_context",turn_id=turn,model="gpt-5.5" if is_implementer else "gpt-5.6-sol")
+        model="gpt-5.5" if is_implementer else "gpt-5.6-sol"
+        if counter==0 and os.environ.get("BOOTSTRAP_WRONG_MODEL"):
+            model="unrelated"
+        emit("turn_context",turn_id=turn,model=model)
         emit("response_item",text="DO-NOT-COPY-THIS")
         if counter==2 and (os.environ.get("OPEN_FAILURE") or os.environ.get("RETRY_PREFIX")):
-            emit("event_msg",type="token_count",info=dict(total_token_usage=dict(input_tokens=150,output_tokens=0,total_tokens=150)))
-        if not (counter==1 and os.environ.get("NO_TARGET") or counter==0 and os.environ.get("NO_BOOTSTRAP")):
+            prefix=json.loads(os.environ["RETRY_PREFIX_COUNTERS"]) if os.environ.get("RETRY_PREFIX_COUNTERS") else dict(input_tokens=150,output_tokens=0,total_tokens=150)
+            emit("event_msg",type="token_count",info=dict(total_token_usage=prefix))
+        open_second=counter==2 and os.environ.get("OPEN_SECOND")
+        if not (counter==1 and os.environ.get("NO_TARGET") or counter==0 and os.environ.get("NO_BOOTSTRAP") or counter==2 and os.environ.get("NO_SUCCESSOR_COUNTERS")):
             endpoint=json.loads(os.environ["LOCAL_COUNTERS"])[counter] if os.environ.get("LOCAL_COUNTERS") else dict(input_tokens=value,output_tokens=0,total_tokens=value)
             if os.environ.get("DUP_FIRST"):
                 emit("event_msg",type="token_count",info=dict(total_token_usage=json.loads(os.environ["DUP_FIRST"])[counter]))
             last=None
             if os.environ.get("GLOBAL_GAP"):
                 last=dict(input_tokens=40,output_tokens=0,total_tokens=40)
-            elif os.environ.get("LAST_USAGE"):
+            elif os.environ.get("LAST_USAGE") and (not os.environ.get("LAST_USAGE_COUNTER") or counter==int(os.environ["LAST_USAGE_COUNTER"])):
                 last=dict(input_tokens=int(os.environ["LAST_USAGE"]),output_tokens=0,total_tokens=int(os.environ["LAST_USAGE"]))
             elif (counter and os.environ.get("EXTERNAL_DELTA")) or os.environ.get("EXTERNAL_BEFORE"):
                 last=dict(input_tokens=10,output_tokens=0,total_tokens=10)
-            emit("event_msg",type="token_count",info=dict(last_token_usage=last,total_token_usage=endpoint))
+            steps=None
+            if os.environ.get("LOCAL_STEPS_BY_COUNTER"):
+                steps=json.loads(os.environ["LOCAL_STEPS_BY_COUNTER"]).get(str(counter))
+            elif counter==1 and os.environ.get("FAILURE_LOCAL_STEPS"):
+                steps=json.loads(os.environ["FAILURE_LOCAL_STEPS"])
+            if steps:
+                for step in steps:
+                    info=dict(total_token_usage=step["total"])
+                    if step.get("last") is not None:
+                        info["last_token_usage"]=step["last"]
+                    emit("event_msg",type="token_count",info=info)
+            else:
+                emit("event_msg",type="token_count",info=dict(last_token_usage=last,total_token_usage=endpoint))
             if os.environ.get("DUP_LAST"):
                 emit("event_msg",type="token_count",info=dict(total_token_usage=json.loads(os.environ["DUP_LAST"])[counter]))
-        if not (counter==1 and os.environ.get("OPEN_FAILURE")):
+            if counter==1 and os.environ.get("DUP_FAILURE"):
+                print(json.dumps(dict(type="event_msg",payload=dict(type="token_count",info=dict(last_token_usage=last,total_token_usage=endpoint)),timestamp=stamps[0])),file=out)
+        if not (counter==1 and os.environ.get("OPEN_FAILURE") or open_second):
             emit("event_msg",type="task_complete",turn_id=turn)
         if value==140 and os.environ.get("AFTER_CLOSE"):
             emit("event_msg",type="token_count",turn_id="foreign",info=json.loads(os.environ["AFTER_CLOSE"]))
+        if counter==0 and os.environ.get("AFTER_BOOTSTRAP_CLOSE"):
+            info=dict(total_token_usage=dict(input_tokens=80,output_tokens=0,total_tokens=80))
+            if os.environ.get("AFTER_BOOTSTRAP_LAST"):
+                info["last_token_usage"]=dict(input_tokens=80,output_tokens=0,total_tokens=80)
+            emit("event_msg",type="token_count",info=info)
         if counter==0 and os.environ.get("EMPTY_TASK"):
             emit("event_msg",type="task_started",turn_id="gap")
             emit("event_msg",type="task_complete",turn_id="gap")

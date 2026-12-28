@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -12,11 +13,18 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
+from uuid import UUID
 
 from ai_dev_loop.errors import ValidationError as AppValidationError
 from ai_dev_loop.integration_api.process_output_auth import (
     ProcessOutputIntegrityError,
     authenticate_process_attempt,
+)
+from ai_dev_loop.scheduler.application.codex_rollout import inspect_authenticated_prefixes
+from ai_dev_loop.scheduler.application.codex_rollout_recovery import (
+    RecoveryAttempt,
+    RecoveryCache,
+    recover_codex_attempts,
 )
 from ai_dev_loop.scheduler.application.codex_usage import authenticated_key
 from ai_dev_loop.scheduler.application.contracts import (
@@ -57,7 +65,9 @@ from ai_dev_loop.scheduler.domain.codex_usage import (
     CodexRevision,
     RolloutClosure,
     RolloutInterval,
+    RolloutPrefix,
     attribute,
+    difference,
     endpoint,
     merge_snapshot,
     session_key,
@@ -86,6 +96,8 @@ from ai_dev_loop.scheduler.domain.token_usage import (
 from ai_dev_loop.scheduler.domain.usage_facts import UsageFactPayloadV1, canonical_sha256
 from ai_dev_loop.scheduler.domain.usage_publication import PublicationReceipt
 from ai_dev_loop.scheduler.domain.usage_recalculate import (
+    CODEX_ROLLOUT_RECALCULATE_VERSION,
+    HISTORY_RECALCULATE_VERSION,
     RecalculateAttempt,
     RecalculateReceipt,
     RecalculateSummary,
@@ -169,6 +181,7 @@ class UsageRecalculateRequest:
     expected_digest: str | None = None
     resume_job_id: str | None = None
     revert_revision: str | None = None
+    include_codex_rollouts: bool = False
 
 
 @dataclass
@@ -233,6 +246,14 @@ class _Draft:
     ordinal: int = 0
     checkpoint_corrupt: bool = False
     observation_native: ProviderNativeUsage | None = None
+    proven: UsageAmount | None = None
+    recovered_amount: UsageAmount | None = None
+    recovered: bool = False
+    launch_at: str | None = None
+    completed_at: str | None = None
+    stdout_turn: str | None = None
+    stdout_ambiguous: bool = False
+    launch_prefix: RolloutPrefix | None = None
 
 
 def parse_usage_recalculate_request(
@@ -246,6 +267,7 @@ def parse_usage_recalculate_request(
     batch_size: int = _DEFAULT_BATCH_SIZE,
     offset: int = 0,
     max_attempts: int = _DEFAULT_MAX_ATTEMPTS,
+    include_codex_rollouts: bool = False,
 ) -> UsageRecalculateRequest:
     modes = [check, apply, resume_job_id is not None, revert is not None]
     if sum(bool(item) for item in modes) != 1:
@@ -273,6 +295,7 @@ def parse_usage_recalculate_request(
             batch_size=batch_size,
             offset=offset,
             max_attempts=max_attempts,
+            include_codex_rollouts=include_codex_rollouts,
         )
     if apply:
         if not all_runs:
@@ -287,9 +310,10 @@ def parse_usage_recalculate_request(
             batch_size=batch_size,
             max_attempts=max_attempts,
             expected_digest=expected_digest,
+            include_codex_rollouts=include_codex_rollouts,
         )
     if resume_job_id is not None:
-        if expected_digest is not None or all_runs or offset:
+        if expected_digest is not None or all_runs or offset or include_codex_rollouts:
             raise AppValidationError(
                 "usage recalculate --resume cannot change the original proposal"
             )
@@ -299,6 +323,10 @@ def parse_usage_recalculate_request(
             batch_size=batch_size,
             max_attempts=max_attempts,
             resume_job_id=resume_job_id,
+        )
+    if include_codex_rollouts:
+        raise AppValidationError(
+            "usage recalculate --include-codex-rollouts requires --check or --apply"
         )
     if not expected_digest:
         raise AppValidationError("usage recalculate revert requires --expected-digest")
@@ -442,7 +470,12 @@ def render_recalculate_report(
             f"observed={_amount_text(item.observed_cumulative)} "
             f"corrected={_amount_text(item.corrected)} "
             f"excluded={_amount_text(item.excluded)} "
-            f"correctable={str(item.correctable).lower()} "
+            + (
+                f"proven={_amount_text(item.proven)} recovered={_amount_text(item.recovered)} "
+                if item.proven is not None or item.recovered is not None
+                else ""
+            )
+            + f"correctable={str(item.correctable).lower()} "
             f"missing={','.join(item.missing_evidence) or '-'} "
             f"causes={','.join(item.exclusion_causes) or '-'} "
             f"diagnostics={','.join(item.diagnostics) or '-'}"
@@ -511,6 +544,7 @@ def _evaluate(
                     lineage_root=lineages.get(run_id, run_id),
                     supports_facts=supports_facts,
                     modern=modern,
+                    recover_rollouts=request.include_codex_rollouts,
                 )
             except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
                 technical = True
@@ -553,13 +587,41 @@ def _evaluate(
                 diagnostics.append("inventory_read_error")
         if truncated and remaining <= 0:
             break
+    recovery_cache = RecoveryCache()
+    proven_map: dict[str, UsageAmount] = {}
     origin_claims = _origin_claims(
         conn,
         runs,
         lineages,
         {item.session for item in drafts if item.session},
     )
-    _apply_codex_session_deltas(drafts, origin_claims)
+    if request.include_codex_rollouts:
+        baseline = copy.deepcopy(drafts)
+        _apply_codex_session_deltas(baseline, origin_claims, recover_rollouts=True)
+        proven_map = {
+            item.attempt_id: (
+                item.corrected if item.classification in {"known", "partial"} else empty_amount()
+            )
+            for item in baseline
+            if item.provider == "codex" and item.inference
+        }
+        _revalidate_frozen_codex_evidence(drafts, conn)
+        recovery_cache = _apply_codex_rollout_recovery(drafts, conn)
+        conflict = _revalidate_frozen_codex_evidence(drafts, conn, recovery_cache)
+        if conflict:
+            diagnostics.append(conflict)
+            for item in drafts:
+                if item.recovered or item.rollout is not None:
+                    item.classification = "conflict"
+                    item.diagnostics.append(conflict)
+                    item.exclusion_causes.append("integrity_conflict")
+                    item.corrected = empty_amount()
+                    item.correctable = False
+    _apply_codex_session_deltas(
+        drafts, origin_claims, recover_rollouts=request.include_codex_rollouts
+    )
+    if request.include_codex_rollouts:
+        _finalize_recovered_amounts(drafts, proven_map)
     _apply_identity_session_evidence(conn, drafts)
     _apply_cursor_reconciliation(conn, artifacts, drafts)
     for item in drafts:
@@ -596,9 +658,18 @@ def _evaluate(
         truncated=truncated,
         technical=technical,
     )
+    algorithm = (
+        CODEX_ROLLOUT_RECALCULATE_VERSION
+        if request.include_codex_rollouts
+        else HISTORY_RECALCULATE_VERSION
+    )
     if schema >= USAGE_PUBLICATION_SCHEMA_VERSION:
         input_payload["categories"] = _category_evidence(drafts)
-    input_digest = input_fingerprint(input_payload)
+    if request.include_codex_rollouts:
+        input_payload["include_codex_rollouts"] = True
+        input_payload["rollout_cuts"] = recovery_cache.opaque_cuts()
+        input_payload["limits"] = {"max_attempts": request.max_attempts}
+    input_digest = input_fingerprint(input_payload, algorithm)
     proposal_payload = _proposal_payload(
         drafts,
         summary,
@@ -646,9 +717,23 @@ def _evaluate(
                 }
                 for row in conflict_rows
             ]
-    proposal_digest = proposal_fingerprint(proposal_payload)
+    if request.include_codex_rollouts:
+        proposal_payload["include_codex_rollouts"] = True
+        proposal_payload["recovered"] = [
+            {
+                "attempt_id": item.attempt_id,
+                "proven": None if item.proven is None else item.proven.model_dump(mode="json"),
+                "recovered": None
+                if item.recovered_amount is None
+                else item.recovered_amount.model_dump(mode="json"),
+                "prefixes": sorted(set(item.prefix_digests)),
+            }
+            for item in sorted(drafts, key=lambda value: (value.run_id, value.attempt_id))
+        ]
+    proposal_digest = proposal_fingerprint(proposal_payload, algorithm)
     page = drafts[request.offset : request.offset + request.batch_size]
     return RecalculateReceipt(
+        algorithm_version=algorithm,
         base_schema_version=schema,
         base_revision=canonical_sha256(
             {
@@ -695,6 +780,7 @@ def _classify_row(
     lineage_root: str,
     supports_facts: bool,
     modern: bool,
+    recover_rollouts: bool = False,
 ) -> tuple[_Draft, str | None]:
     effect = str(row["effect_kind"])
     status = str(row["status"])
@@ -727,6 +813,8 @@ def _classify_row(
         fence=str(row["completion_fence_id"]) if row["completion_fence_id"] else None,
         envelope=authorized_digest(row["completion_envelope_sha256"]),
         launch_digest=authorized_digest(row["launch_intent_sha256"]),
+        launch_at=_optional_instant(row, "launch_requested_at"),
+        completed_at=_optional_instant(row, "completed_at"),
     )
     publisher_key = None
     if effect == RECONCILE_CURSOR_SDK_RUN_EFFECT_KIND:
@@ -762,6 +850,9 @@ def _classify_row(
         claimed = meta.get("codex_sessions")
         if isinstance(claimed, dict) and isinstance(claimed.get(role), str):
             draft.session = claimed[role]
+        raw_ids = meta.get("codex_session_ids")
+        if isinstance(raw_ids, dict) and isinstance(raw_ids.get(role), str):
+            draft.extra["session_id"] = raw_ids[role]
         try:
             draft.previous_attempt_id = predecessor(conn, draft.attempt_id)
         except sqlite3.Error:
@@ -946,6 +1037,9 @@ def _classify_row(
                     draft.diagnostics.extend(
                         code for item in payload.diagnostic_codes if (code := public_code(item))
                     )
+                if recover_rollouts:
+                    _attach_stored_rollout_diagnostic(draft, artifacts, row)
+                    _enrich_codex_recovery_metadata(draft, artifacts, conn, row, observations)
                 return draft, publisher_key
         if payload.coverage == "complete" and draft.original.total_tokens is not None:
             draft.observed_cumulative = draft.original
@@ -970,13 +1064,17 @@ def _classify_row(
                 code for item in payload.diagnostic_codes if (code := public_code(item))
             )
         if provider == "codex":
-            _enrich_codex_from_sources(draft, artifacts, conn, row, observations)
+            _enrich_codex_from_sources(
+                draft, artifacts, conn, row, observations, recover_rollouts=recover_rollouts
+            )
             _recompute_codex_original(draft)
         elif provider == "cursor":
             _enrich_cursor_from_sources(draft, artifacts, row)
         return draft, publisher_key
     if provider == "codex":
-        _enrich_codex_from_sources(draft, artifacts, conn, row, ())
+        _enrich_codex_from_sources(
+            draft, artifacts, conn, row, (), recover_rollouts=recover_rollouts
+        )
         _recompute_codex_original(draft)
     else:
         _enrich_cursor_from_sources(draft, artifacts, row)
@@ -1010,6 +1108,7 @@ def _apply_selection(
     if bound.rollout is not None:
         draft.prefix_digests.append(bound.rollout.prefix.sha256)
         draft.rollout = bound.rollout
+        draft.extra["original_rollout"] = bound.rollout
     if revision.contribution is not None:
         draft.corrected = amount_from_normalized(revision.contribution.normalized)
         draft.classification = "known" if revision.coverage == "complete" else "partial"
@@ -1071,12 +1170,77 @@ def _recompute_codex_original(draft: _Draft) -> None:
         draft.observed_cumulative = amount_from_normalized(last.normalized)
 
 
+def _enrich_codex_recovery_metadata(
+    draft: _Draft,
+    artifacts: ReadOnlyProtectedArtifactStore,
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    observations: tuple[UsageObservationV1, ...],
+) -> None:
+    """Load authenticated recovery metadata without rewriting a selected original."""
+    del observations
+    outcome, invocation = _authenticate(artifacts, row, draft)
+    if outcome is None or invocation is None:
+        draft.extra["session_authenticated"] = False
+        return
+    draft.configured_model = draft.configured_model or configured_model_from_invocation(
+        "codex", draft.role or "reviewer", invocation
+    )
+    key = authenticated_key(invocation, outcome, reviewer=draft.role == "reviewer")
+    session = _codex_session_id(
+        invocation, outcome, reviewer=draft.role == "reviewer", bootstrap=draft.bootstrap
+    )
+    if isinstance(session, str) and session:
+        draft.extra["session_id"] = session
+        expected = _opaque_session_key(draft.session) if draft.session else key
+        if key and expected == key and session_key(session) == key:
+            draft.extra["session_authenticated"] = True
+            if draft.session is None:
+                draft.session = key
+        else:
+            draft.extra["session_authenticated"] = False
+    path = relative_source_path(outcome.get("events_path"))
+    digest = authorized_digest(outcome.get("events_sha256"))
+    if path and digest:
+        data, state = _read_source(artifacts, draft, path, digest)
+        if data is not None and state != "conflict":
+            try:
+                inspected = inspect_codex_jsonl(data.decode("utf-8"), session)
+            except UnicodeDecodeError:
+                _bind_launch_prefix(draft, invocation)
+                return
+            _bind_stdout_identity(draft, inspected)
+    _bind_launch_prefix(draft, invocation)
+    del conn
+
+
+def _sqlite_identity_ok(conn: sqlite3.Connection, draft: _Draft) -> bool:
+    tables = {
+        str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if "scheduler_codex_usage_identities" not in tables:
+        return True
+    identity = conn.execute(
+        """
+        SELECT session_key FROM scheduler_codex_usage_identities
+        WHERE attempt_id = ?
+        """,
+        (draft.attempt_id,),
+    ).fetchone()
+    if identity is None:
+        return True
+    expected = _opaque_session_key(draft.session)
+    return expected is not None and expected == str(identity[0])
+
+
 def _enrich_codex_from_sources(
     draft: _Draft,
     artifacts: ReadOnlyProtectedArtifactStore,
     conn: sqlite3.Connection,
     row: sqlite3.Row,
     observations: tuple[UsageObservationV1, ...],
+    *,
+    recover_rollouts: bool = False,
 ) -> None:
     del conn
     outcome, invocation = _authenticate(artifacts, row, draft)
@@ -1114,6 +1278,10 @@ def _enrich_codex_from_sources(
     session = _codex_session_id(
         invocation, outcome, reviewer=draft.role == "reviewer", bootstrap=draft.bootstrap
     )
+    if isinstance(session, str) and session:
+        draft.extra["session_id"] = session
+        if key and session_key(session) == key:
+            draft.extra["session_authenticated"] = True
     if (
         isinstance(thread, str)
         and isinstance(session, str)
@@ -1177,6 +1345,8 @@ def _enrich_codex_from_sources(
             draft.source_digests.append(digest)
             draft.source_digest = digest
             draft.ordinal = inspected.ordinal
+            if recover_rollouts:
+                _bind_stdout_identity(draft, inspected)
             if not inspected.identity_ok:
                 jsonl_ok = False
                 draft.session = None
@@ -1307,6 +1477,31 @@ def _enrich_codex_from_sources(
                 return
     if draft.endpoint is not None and draft.session:
         draft.correctable = True
+    _bind_launch_prefix(draft, invocation)
+
+
+def _bind_stdout_identity(draft: _Draft, inspected: object) -> None:
+    conflict = bool(getattr(inspected, "turn_conflict", False))
+    turn_id = getattr(inspected, "turn_id", None)
+    if conflict:
+        draft.stdout_ambiguous = True
+        draft.stdout_turn = None
+        return
+    if isinstance(turn_id, str) and turn_id:
+        draft.stdout_turn = turn_id
+
+
+def _bind_launch_prefix(draft: _Draft, invocation: dict[str, object]) -> None:
+    raw = invocation.get("usage_prefix")
+    if raw is None:
+        return
+    try:
+        draft.launch_prefix = RolloutPrefix.model_validate(raw)
+    except Exception:
+        draft.classification = "conflict"
+        draft.diagnostics.append("codex_rollout_unbound")
+        draft.exclusion_causes.append("integrity_conflict")
+        draft.correctable = False
 
 
 def _register_sdk_dependencies(
@@ -2366,6 +2561,7 @@ def _apply_stored_rollout(
         draft.exclusion_causes.append("integrity_conflict")
         return
     draft.rollout = rollout
+    draft.extra["original_rollout"] = rollout
     draft.prefix_digests.append(rollout.prefix.sha256)
     draft.endpoint = rollout.end
     draft.observed_cumulative = amount_from_native_codex(rollout.end)
@@ -2395,8 +2591,443 @@ def _agree_rollout_stdout(
         draft.rollout = draft.rollout.model_copy(update={"end": merged})
 
 
+def _optional_instant(row: sqlite3.Row, key: str) -> str | None:
+    try:
+        value = row[key]
+    except (IndexError, KeyError):
+        return None
+    return str(value) if isinstance(value, str) and value else None
+
+
+def _predecessor_frozen_conflict(item: _Draft, by_attempt: dict[str, _Draft]) -> bool:
+    seen: set[str] = set()
+    current = item.previous_attempt_id
+    while current and current not in seen:
+        seen.add(current)
+        previous = by_attempt.get(current)
+        if previous is None:
+            return False
+        if (
+            previous.extra.get("frozen_rollout_conflict")
+            or previous.classification == "conflict"
+            or "integrity_conflict" in previous.exclusion_causes
+        ):
+            return True
+        current = previous.previous_attempt_id
+    return False
+
+
+def _attach_stored_rollout_diagnostic(
+    draft: _Draft,
+    artifacts: ReadOnlyProtectedArtifactStore,
+    row: sqlite3.Row,
+) -> None:
+    outcome, _invocation = _authenticate(artifacts, row, draft)
+    if outcome is None:
+        return
+    error = public_rollout_error(outcome.get("usage_rollout_error"))
+    if error is None:
+        return
+    if error not in draft.diagnostics:
+        draft.diagnostics.append(error)
+    if error not in draft.missing_evidence:
+        draft.missing_evidence.append(error)
+
+
+def _mark_frozen_evidence_conflict(draft: _Draft, code: str) -> None:
+    draft.extra["frozen_rollout_conflict"] = True
+    if code not in draft.diagnostics:
+        draft.diagnostics.append(code)
+    draft.rollout = None
+    draft.recovered = False
+    stdout_proven = draft.original.total_tokens is not None
+    if stdout_proven:
+        return
+    draft.classification = "conflict"
+    if "integrity_conflict" not in draft.exclusion_causes:
+        draft.exclusion_causes.append("integrity_conflict")
+    draft.corrected = empty_amount()
+    draft.correctable = False
+    draft.endpoint = None
+    draft.closed = False
+
+
+def _admitted_raw_session(draft: _Draft, conn: sqlite3.Connection) -> str | None:
+    if draft.extra.get("session_authenticated") is not True:
+        return None
+    if not draft.role:
+        return None
+    raw = draft.extra.get("session_id")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    session = _opaque_session_key(draft.session) if draft.session else None
+    try:
+        if str(UUID(raw)) != raw or (session and session_key(raw) != session):
+            return None
+    except ValueError:
+        return None
+    if not _sqlite_identity_ok(conn, draft):
+        return None
+    return raw
+
+
+def _has_local_rollout_proof(item: _Draft) -> bool:
+    if item.scope == "turn" and item.recovered and item.endpoint is not None:
+        return True
+    rollout = item.rollout
+    if rollout is None:
+        return False
+    if rollout.first_local is not None or rollout.count > 1:
+        try:
+            start = rollout.first_local if rollout.first_local is not None else rollout.base
+            delta = difference(rollout.end, start)
+        except ValueError:
+            return False
+        return bool(delta.input_tokens or delta.output_tokens or rollout.count > 1)
+    return False
+
+
+def _original_prefixes(draft: _Draft) -> list[RolloutPrefix]:
+    prefixes: list[RolloutPrefix] = []
+    if draft.launch_prefix is not None:
+        prefixes.append(draft.launch_prefix)
+    original = draft.extra.get("original_rollout")
+    rollout = original if isinstance(original, RolloutInterval) else None
+    if rollout is None and draft.bound is not None:
+        rollout = draft.bound.rollout
+    if rollout is None:
+        rollout = draft.rollout
+    if rollout is not None:
+        prefixes.append(rollout.prefix)
+        if rollout.prior is not None:
+            prefixes.append(rollout.prior)
+    return prefixes
+
+
+def _revalidate_frozen_codex_evidence(
+    drafts: list[_Draft],
+    conn: sqlite3.Connection,
+    cache: RecoveryCache | None = None,
+) -> str | None:
+    """Reject rewritten original prefixes before selected reuse or recovered merges."""
+    grouped: dict[str, list[_Draft]] = {}
+    for draft in drafts:
+        if draft.provider != "codex" or not draft.inference:
+            continue
+        raw = _admitted_raw_session(draft, conn)
+        if raw is None:
+            continue
+        grouped.setdefault(raw, []).append(draft)
+    session_conflict = None
+    for raw, items in grouped.items():
+        prefixes: list[RolloutPrefix] = []
+        for draft in items:
+            prefixes.extend(_original_prefixes(draft))
+        if cache is not None:
+            cut = cache.cuts.get(raw)
+            if cut is not None and cut.frozen.prefix is not None:
+                prefixes.append(cut.frozen.prefix)
+        if not prefixes:
+            continue
+        failed, conflict = inspect_authenticated_prefixes(raw, prefixes)
+        if conflict:
+            public = public_code(conflict) or "codex_rollout_corrupt"
+            session_conflict = session_conflict or public
+            for draft in items:
+                if _original_prefixes(draft) or (cache is not None and raw in cache.cuts):
+                    _mark_frozen_evidence_conflict(draft, public)
+            continue
+        if not failed:
+            continue
+        failed_keys = {(prefix.size, prefix.sha256) for prefix in failed}
+        public = "codex_rollout_corrupt"
+        cut_failed = False
+        if cache is not None:
+            cut = cache.cuts.get(raw)
+            if cut is not None and cut.frozen.prefix is not None:
+                cut_failed = (cut.frozen.prefix.size, cut.frozen.prefix.sha256) in failed_keys
+        if cut_failed:
+            session_conflict = session_conflict or public
+        for draft in items:
+            owned = {(prefix.size, prefix.sha256) for prefix in _original_prefixes(draft)}
+            if owned & failed_keys or cut_failed:
+                _mark_frozen_evidence_conflict(draft, public)
+    return session_conflict
+
+
+def _apply_codex_rollout_recovery(drafts: list[_Draft], conn: sqlite3.Connection) -> RecoveryCache:
+    attempts: list[RecoveryAttempt] = []
+    by_id = {item.attempt_id: item for item in drafts}
+    for draft in drafts:
+        if draft.provider != "codex" or not draft.inference or draft.classification == "active":
+            continue
+        session = _opaque_session_key(draft.session) if draft.session else None
+        session_id = draft.extra.get("session_id")
+        raw = session_id if isinstance(session_id, str) and session_id.strip() else None
+        authenticated = draft.extra.get("session_authenticated") is True
+        identity_ok = _sqlite_identity_ok(conn, draft)
+        if raw is not None:
+            try:
+                if str(UUID(raw)) != raw or (session and session_key(raw) != session):
+                    raw = None
+                    authenticated = False
+            except ValueError:
+                raw = None
+                authenticated = False
+        if not authenticated or not identity_ok:
+            raw = None
+        proven = draft.endpoint is not None and draft.diagnostic is None
+        attempts.append(
+            RecoveryAttempt(
+                attempt_id=draft.attempt_id,
+                session_id=raw,
+                session=session,
+                role=draft.role,
+                model=draft.configured_model,
+                bootstrap=draft.bootstrap,
+                previous_attempt_id=draft.previous_attempt_id,
+                causal_order=draft.causal_order,
+                endpoint=draft.endpoint,
+                closed=draft.closed,
+                stdout_turn=draft.stdout_turn,
+                launch_at=draft.launch_at,
+                completed_at=draft.completed_at,
+                already_proven=proven,
+                evidence_ok=authenticated and raw is not None,
+                identity_ok=identity_ok,
+                diagnostic=draft.diagnostic,
+                stdout_ambiguous=draft.stdout_ambiguous,
+                launch_prefix=draft.launch_prefix,
+                scope=draft.scope,
+            )
+        )
+    chain_scopes: dict[tuple[str, str], set[str]] = {}
+    for draft in drafts:
+        if draft.provider != "codex" or not draft.inference or not draft.session or not draft.role:
+            continue
+        if draft.scope in {"turn", "session"} and draft.endpoint is not None:
+            # A recovered attempt without stdout must not force session scope
+            # onto a chain whose proven stdout contributions are turn-scoped.
+            if draft.original.total_tokens is None and draft.scope == "session":
+                continue
+            chain_scopes.setdefault((draft.session, draft.role), set()).add(draft.scope)
+    for attempt in attempts:
+        draft = by_id[attempt.attempt_id]
+        scopes = chain_scopes.get((draft.session or "", draft.role or ""), set())
+        if scopes == {"turn"}:
+            attempt.scope = "turn"
+            draft.scope = "turn"
+            if (
+                draft.original.total_tokens is None
+                and draft.classification != "conflict"
+                and not draft.extra.get("frozen_rollout_conflict")
+            ):
+                # Live capture may have stored a session cumulative for a
+                # missing-stdout attempt. Turn recovery must start from the
+                # demonstrated local increment, not that session endpoint.
+                draft.endpoint = None
+                draft.rollout = None
+                draft.closed = False
+                if draft.diagnostic in {None, "codex_missing_boundary"}:
+                    draft.diagnostic = None
+                attempt.endpoint = None
+                attempt.closed = False
+                attempt.already_proven = False
+                if attempt.diagnostic == "codex_scope_changed":
+                    attempt.diagnostic = None
+                if draft.diagnostic == "codex_scope_changed":
+                    draft.diagnostic = None
+                draft.diagnostics = [
+                    code for code in draft.diagnostics if code != "codex_scope_changed"
+                ]
+                attempt.diagnostic = draft.diagnostic
+                attempt.rollout = None
+    cache = recover_codex_attempts(attempts)
+    for recovered in attempts:
+        draft = by_id[recovered.attempt_id]
+        if draft.extra.get("frozen_rollout_conflict"):
+            continue
+        if recovered.prefix is not None:
+            draft.prefix_digests.append(recovered.prefix.sha256)
+            draft.extra["rollout_prefix_size"] = recovered.prefix.size
+        if recovered.diagnostic:
+            code = public_code(recovered.diagnostic) or "codex_rollout_unverified"
+            if recovered.diagnostic in {
+                "codex_rollout_conflict",
+                "codex_rollout_corrupt",
+                "codex_rollout_missing",
+                "codex_rollout_unsafe",
+            } and (
+                draft.launch_prefix is not None
+                or draft.rollout is not None
+                or recovered.diagnostic == "codex_rollout_conflict"
+            ):
+                _mark_frozen_evidence_conflict(draft, code)
+                continue
+            if code not in draft.diagnostics:
+                draft.diagnostics.append(code)
+            if code not in draft.missing_evidence and not recovered.already_proven:
+                draft.missing_evidence.append(code)
+            if draft.diagnostic is None:
+                draft.diagnostic = code
+        if recovered.already_proven:
+            if draft.extra.get("frozen_rollout_conflict"):
+                continue
+            if recovered.diagnostic == "codex_rollout_conflict":
+                draft.classification = "conflict"
+                if "codex_rollout_conflict" not in draft.diagnostics:
+                    draft.diagnostics.append("codex_rollout_conflict")
+                draft.exclusion_causes.append("integrity_conflict")
+                draft.corrected = empty_amount()
+                draft.correctable = False
+                if draft.scope == "turn":
+                    draft.endpoint = recovered.endpoint
+                    draft.closed = False
+                continue
+            if recovered.diagnostic in {
+                "codex_rollout_unverified",
+                "codex_rollout_ambiguous",
+            }:
+                # A rejected task match cannot enrich independently authenticated
+                # stdout with rollout categories or supply a later baseline.
+                continue
+            if recovered.endpoint is not None and draft.endpoint is not None:
+                try:
+                    draft.endpoint = merge_snapshot(draft.endpoint, recovered.endpoint)
+                    draft.observed_cumulative = amount_from_native_codex(draft.endpoint)
+                except ValueError:
+                    draft.classification = "conflict"
+                    draft.diagnostics.append("codex_rollout_conflict")
+                    draft.exclusion_causes.append("integrity_conflict")
+                    draft.corrected = empty_amount()
+                    continue
+            if recovered.rollout is not None and draft.scope != "turn":
+                draft.rollout = recovered.rollout
+                draft.prefix_digests.append(recovered.rollout.prefix.sha256)
+                if recovered.rollout.prior is not None:
+                    draft.prefix_digests.append(recovered.rollout.prior.sha256)
+            continue
+        if (
+            recovered.closed
+            and not recovered.recovered
+            and (recovered.endpoint is not None or recovered.recovered_end is not None)
+        ):
+            if draft.scope == "turn":
+                # Keep the cumulative frontier for later baselines without
+                # treating it as a demonstrated turn contribution.
+                if recovered.diagnostic:
+                    draft.diagnostic = recovered.diagnostic
+                continue
+            draft.endpoint = recovered.endpoint
+            draft.closed = True
+            if recovered.diagnostic:
+                draft.diagnostic = recovered.diagnostic
+            draft.scope = "session"
+            if recovered.rollout is not None:
+                draft.rollout = recovered.rollout
+                draft.prefix_digests.append(recovered.rollout.prefix.sha256)
+                if recovered.rollout.prior is not None:
+                    draft.prefix_digests.append(recovered.rollout.prior.sha256)
+            if draft.source_digest is None and recovered.prefix is not None:
+                draft.source_digest = recovered.prefix.sha256
+            continue
+        if not recovered.recovered or recovered.endpoint is None:
+            continue
+        if draft.extra.get("frozen_rollout_conflict"):
+            continue
+        if draft.endpoint is not None and draft.scope != "turn":
+            try:
+                recovered_end = merge_snapshot(draft.endpoint, recovered.endpoint)
+            except ValueError:
+                draft.classification = "conflict"
+                draft.diagnostics.append("codex_rollout_conflict")
+                draft.exclusion_causes.append("integrity_conflict")
+                draft.corrected = empty_amount()
+                continue
+        else:
+            recovered_end = recovered.endpoint
+        draft.endpoint = recovered_end
+        draft.observed_cumulative = amount_from_native_codex(recovered_end)
+        draft.closed = recovered.closed
+        if draft.scope != "turn":
+            draft.scope = "session"
+        draft.diagnostic = recovered.diagnostic
+        draft.recovered = True
+        if recovered.rollout is not None and draft.scope != "turn":
+            draft.rollout = recovered.rollout.model_copy(update={"end": recovered_end})
+            draft.prefix_digests.append(recovered.rollout.prefix.sha256)
+            if recovered.rollout.prior is not None:
+                draft.prefix_digests.append(recovered.rollout.prior.sha256)
+        if draft.source_digest is None and recovered.prefix is not None:
+            draft.source_digest = recovered.prefix.sha256
+        draft.correctable = True
+        resolved_gaps = {"codex_missing_boundary"}
+        if recovered.diagnostic is None:
+            resolved_gaps.update({"codex_rollout_attribution_gap", "codex_rollout_global_gap"})
+        draft.diagnostics = [code for code in draft.diagnostics if code not in resolved_gaps]
+        if draft.scope == "turn" and "codex_scope_changed" in draft.diagnostics:
+            draft.diagnostics = [
+                code for code in draft.diagnostics if code != "codex_scope_changed"
+            ]
+        draft.missing_evidence = [
+            code
+            for code in draft.missing_evidence
+            if code
+            not in {
+                "codex_missing_boundary",
+                "codex_rollout_unverified",
+                "codex_outcome_unavailable",
+            }
+        ]
+    return cache
+
+
+def _amount_delta(current: UsageAmount, previous: UsageAmount) -> UsageAmount:
+    def _sub(left: int | None, right: int | None) -> int | None:
+        if left is None:
+            return None
+        return max(left - (right or 0), 0)
+
+    return UsageAmount(
+        total_tokens=_sub(current.total_tokens, previous.total_tokens),
+        input_tokens=_sub(current.input_tokens, previous.input_tokens),
+        output_tokens=_sub(current.output_tokens, previous.output_tokens),
+        cache_read=_sub(current.cache_read, previous.cache_read),
+        cache_write=_sub(current.cache_write, previous.cache_write),
+    )
+
+
+def _finalize_recovered_amounts(drafts: list[_Draft], proven_map: dict[str, UsageAmount]) -> None:
+    for item in drafts:
+        if item.provider != "codex" or not item.inference:
+            continue
+        proven = proven_map.get(item.attempt_id, empty_amount())
+        item.proven = proven
+        proven_total = proven.total_tokens
+        corrected_total = item.corrected.total_tokens
+        measured_zero = (
+            item.recovered and corrected_total == 0 and (proven_total is None or proven_total == 0)
+        )
+        if measured_zero:
+            item.recovered_amount = item.corrected
+            if "codex_rollout_recovered" not in item.diagnostics:
+                item.diagnostics.append("codex_rollout_recovered")
+            continue
+        if corrected_total is None or corrected_total <= (proven_total or 0):
+            item.recovered_amount = empty_amount()
+            continue
+        item.recovered_amount = (
+            item.corrected if not proven_total else _amount_delta(item.corrected, proven)
+        )
+        if item.recovered_amount.total_tokens and "codex_rollout_recovered" not in item.diagnostics:
+            item.diagnostics.append("codex_rollout_recovered")
+
+
 def _apply_codex_session_deltas(
-    drafts: list[_Draft], origin_claims: dict[str, list[tuple[int, str, str | None]]]
+    drafts: list[_Draft],
+    origin_claims: dict[str, list[tuple[int, str, str | None]]],
+    *,
+    recover_rollouts: bool = False,
 ) -> None:
     items = [
         item
@@ -2433,27 +3064,262 @@ def _apply_codex_session_deltas(
                 or bool(earlier_foreign)
             ):
                 item.reused_origin = True
+        if not recover_rollouts:
+            if item.from_selection and item.bound is not None and item.revision is not None:
+                previous = (
+                    bounds.get(item.previous_attempt_id) if item.previous_attempt_id else None
+                )
+                previous_revision = (
+                    revisions.get(item.previous_attempt_id) if item.previous_attempt_id else None
+                )
+                gap = item.revision.contribution is None and item.revision.diagnostic in {
+                    "codex_boundary_gap",
+                    "codex_missing_boundary",
+                    "codex_unverified_origin",
+                    "codex_session_unverified",
+                }
+                if gap and previous is not None and previous.value is not None:
+                    revision = attribute(
+                        item.bound,
+                        previous,
+                        previous_revision,
+                        reused_origin=item.reused_origin,
+                    )
+                    bounds[item.attempt_id] = item.bound
+                    revisions[item.attempt_id] = revision
+                    item.revision = revision
+                    item.revision_digest = revision.digest()
+                    _apply_revision_amounts(item, revision)
+                    continue
+                bounds[item.attempt_id] = item.bound
+                revisions[item.attempt_id] = item.revision
+                continue
+            if item.classification in {"conflict", "unverified_candidate", "not_applicable"}:
+                bound = _boundary_from_draft(item, force_gap=True)
+                bounds[item.attempt_id] = bound
+                revisions[item.attempt_id] = attribute(bound, None, None)
+                item.correctable = False
+                continue
+            bound = _boundary_from_draft(item)
+            previous = bounds.get(item.previous_attempt_id) if item.previous_attempt_id else None
+            previous_revision = (
+                revisions.get(item.previous_attempt_id) if item.previous_attempt_id else None
+            )
+            revision = attribute(
+                bound,
+                previous,
+                previous_revision,
+                reused_origin=item.reused_origin,
+            )
+            bounds[item.attempt_id] = bound
+            revisions[item.attempt_id] = revision
+            item.bound = bound
+            item.revision = revision
+            item.boundary_digest = bound.digest()
+            item.revision_digest = revision.digest()
+            _apply_revision_amounts(item, revision)
+            if item.settlement in {"pending", "debt"}:
+                item.classification = "debt"
+            continue
+        stdout_proven = item.original.total_tokens is not None and item.endpoint is not None
+        disputed = (
+            item.classification == "conflict"
+            or "integrity_conflict" in item.exclusion_causes
+            or "codex_rollout_conflict" in item.diagnostics
+            or item.stdout_ambiguous
+            or "codex_rollout_ambiguous" in item.diagnostics
+            or (
+                "codex_rollout_attribution_gap" in item.diagnostics
+                and not _has_local_rollout_proof(item)
+            )
+            or item.diagnostic
+            in {
+                "codex_rollout_ambiguous",
+                "codex_rollout_unverified",
+                "codex_scope_unverified",
+                "codex_counter_discontinuity",
+                "codex_invalid_counters",
+            }
+            or "codex_invalid_counters" in item.diagnostics
+            or (
+                item.diagnostic == "codex_rollout_attribution_gap"
+                and not _has_local_rollout_proof(item)
+            )
+            or _predecessor_frozen_conflict(item, by_attempt)
+            or (item.extra.get("frozen_rollout_conflict") and not stdout_proven)
+        )
+        preserve_closed_endpoint = (
+            disputed
+            and item.closed
+            and item.endpoint is not None
+            and not item.recovered
+            and item.diagnostic
+            in {
+                "codex_rollout_attribution_gap",
+                "codex_rollout_global_gap",
+                "codex_counter_discontinuity",
+            }
+            and item.classification != "conflict"
+            and "codex_rollout_conflict" not in item.diagnostics
+            and not item.stdout_ambiguous
+            and "codex_invalid_counters" not in item.diagnostics
+        )
+        preserve_proven_stdout = (
+            stdout_proven
+            and (item.scope == "turn" or item.bootstrap)
+            and item.classification != "conflict"
+            and "codex_rollout_conflict" not in item.diagnostics
+            and not item.stdout_ambiguous
+            and "codex_invalid_counters" not in item.diagnostics
+            and item.diagnostic
+            not in {
+                "codex_counter_discontinuity",
+                "codex_invalid_counters",
+                "codex_scope_unverified",
+            }
+            and (
+                item.diagnostic in {"codex_rollout_ambiguous", "codex_rollout_unverified"}
+                or "codex_rollout_ambiguous" in item.diagnostics
+                or "codex_rollout_unverified" in item.diagnostics
+            )
+        )
+        if disputed:
+            bound = _boundary_from_draft(
+                item, force_gap=not (preserve_closed_endpoint or preserve_proven_stdout)
+            )
+            local_proof = _has_local_rollout_proof(item)
+            proven_bound = (
+                bound.model_copy(update={"diagnostic": None})
+                if bound.value is not None
+                and (
+                    preserve_proven_stdout
+                    or (preserve_closed_endpoint and stdout_proven and local_proof)
+                )
+                else bound
+            )
+            previous = bounds.get(item.previous_attempt_id) if item.previous_attempt_id else None
+            previous_revision = (
+                revisions.get(item.previous_attempt_id) if item.previous_attempt_id else None
+            )
+            bounds[item.attempt_id] = bound
+            revisions[item.attempt_id] = attribute(
+                proven_bound,
+                previous if preserve_proven_stdout else None,
+                previous_revision if preserve_proven_stdout else None,
+                reused_origin=item.reused_origin,
+            )
+            item.bound = bound
+            item.revision = revisions[item.attempt_id]
+            item.boundary_digest = bound.digest()
+            item.revision_digest = item.revision.digest()
+            _apply_revision_amounts(item, item.revision)
+            if (
+                item.classification == "conflict"
+                or "codex_rollout_conflict" in item.diagnostics
+                or item.extra.get("frozen_rollout_conflict")
+                or _predecessor_frozen_conflict(item, by_attempt)
+            ):
+                item.classification = "conflict"
+                item.corrected = empty_amount()
+            item.correctable = False
+            continue
         if item.from_selection and item.bound is not None and item.revision is not None:
             previous = bounds.get(item.previous_attempt_id) if item.previous_attempt_id else None
             previous_revision = (
                 revisions.get(item.previous_attempt_id) if item.previous_attempt_id else None
             )
+            rebuilt = (
+                item.recovered
+                or (
+                    item.rollout is not None
+                    and (
+                        item.bound.rollout is None
+                        or item.bound.value != item.endpoint
+                        or item.revision.contribution is None
+                    )
+                )
+                or (
+                    item.diagnostic
+                    in {
+                        "codex_rollout_ambiguous",
+                        "codex_rollout_attribution_gap",
+                        "codex_rollout_global_gap",
+                    }
+                    or item.stdout_ambiguous
+                )
+                or (
+                    item.bound is not None
+                    and item.endpoint is not None
+                    and item.bound.value != item.endpoint
+                )
+                or (
+                    item.bound is not None
+                    and item.rollout is not None
+                    and item.bound.rollout != item.rollout
+                )
+                or (item.bound is not None and item.bound.scope != item.scope)
+                or item.revision.diagnostic == "codex_scope_changed"
+                or "codex_scope_changed" in item.diagnostics
+            )
+            if rebuilt:
+                bound = _boundary_from_draft(item)
+                stdout_proven = item.original.total_tokens is not None and item.endpoint is not None
+                local_proof = _has_local_rollout_proof(item)
+                proven_bound = (
+                    bound.model_copy(update={"diagnostic": None})
+                    if stdout_proven
+                    and local_proof
+                    and item.closed
+                    and not item.recovered
+                    and item.diagnostic
+                    in {"codex_rollout_attribution_gap", "codex_rollout_global_gap"}
+                    and bound.value is not None
+                    else bound
+                )
+                revision = attribute(
+                    proven_bound,
+                    previous,
+                    previous_revision,
+                    reused_origin=item.reused_origin,
+                )
+                bounds[item.attempt_id] = bound
+                revisions[item.attempt_id] = revision
+                item.bound = bound
+                item.revision = revision
+                item.boundary_digest = bound.digest()
+                item.revision_digest = revision.digest()
+                _apply_revision_amounts(item, revision)
+                continue
             gap = item.revision.contribution is None and item.revision.diagnostic in {
                 "codex_boundary_gap",
                 "codex_missing_boundary",
                 "codex_unverified_origin",
                 "codex_session_unverified",
             }
-            if gap and previous is not None and previous.value is not None:
+            if (
+                gap
+                and previous is not None
+                and previous.value is not None
+                and item.diagnostic
+                not in {
+                    "codex_rollout_ambiguous",
+                    "codex_rollout_attribution_gap",
+                    "codex_rollout_conflict",
+                }
+                and not item.stdout_ambiguous
+            ):
+                bound = _boundary_from_draft(item)
                 revision = attribute(
-                    item.bound,
+                    bound,
                     previous,
                     previous_revision,
                     reused_origin=item.reused_origin,
                 )
-                bounds[item.attempt_id] = item.bound
+                bounds[item.attempt_id] = bound
                 revisions[item.attempt_id] = revision
+                item.bound = bound
                 item.revision = revision
+                item.boundary_digest = bound.digest()
                 item.revision_digest = revision.digest()
                 _apply_revision_amounts(item, revision)
                 continue
@@ -2876,6 +3742,7 @@ def _load_runs(conn: sqlite3.Connection) -> dict[str, dict[str, object]]:
         sequence_id = None
         corrupt = False
         sessions: dict[str, str] = {}
+        session_ids: dict[str, str] = {}
         payload = str(row["state_payload"])
         stored = str(row["state_payload_sha256"])
         run_id = str(row["run_id"])
@@ -2918,6 +3785,7 @@ def _load_runs(conn: sqlite3.Connection) -> dict[str, dict[str, object]]:
                                 sid = binding.get("session_id")
                             if isinstance(sid, str) and sid.strip():
                                 sessions[role] = session_key(sid)
+                                session_ids[role] = sid
             else:
                 corrupt = True
         runs[run_id] = {
@@ -2927,6 +3795,7 @@ def _load_runs(conn: sqlite3.Connection) -> dict[str, dict[str, object]]:
             "version": int(row["version"]),
             "corrupt": corrupt,
             "codex_sessions": {} if corrupt else sessions,
+            "codex_session_ids": {} if corrupt else session_ids,
         }
     return runs
 
@@ -3173,6 +4042,8 @@ def _freeze(item: _Draft) -> RecalculateAttempt:
         observed_cumulative=item.observed_cumulative,
         corrected=item.corrected,
         excluded=item.excluded,
+        proven=item.proven,
+        recovered=item.recovered_amount,
         exclusion_causes=codes(item.exclusion_causes),
         missing_evidence=codes(item.missing_evidence),
         diagnostics=codes(item.diagnostics),
@@ -3311,7 +4182,9 @@ def _show(value: int | None) -> str:
     return "unknown" if value is None else str(value)
 
 
-def _amount_text(amount: UsageAmount) -> str:
+def _amount_text(amount: UsageAmount | None) -> str:
+    if amount is None:
+        return "total=-/in=-/out=-/cr=-/cw=-"
     return (
         f"total={_show(amount.total_tokens)}"
         f"/in={_show(amount.input_tokens)}"

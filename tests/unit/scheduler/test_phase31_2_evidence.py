@@ -465,7 +465,8 @@ def test_r01_damaged_suffix_preserves_only_baseline(anchored, suffix):
     result = codex_rollout.capture(
         invocation, SID, stop=NOW + timedelta(seconds=4), turn="b", has_stdout=True
     )
-    assert set(result) == {"usage_rollout_base"}
+    assert set(result) == {"usage_rollout_base", "usage_rollout_error"}
+    assert result["usage_rollout_error"] == "codex_rollout_corrupt"
     assert result["usage_rollout_base"]["total_tokens"] == 130
 
 

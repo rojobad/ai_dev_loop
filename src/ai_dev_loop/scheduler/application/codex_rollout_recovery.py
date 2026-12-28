@@ -1,0 +1,1017 @@
+"""Recover demonstrable Codex increments from ledger-bound session rollouts."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from uuid import UUID
+
+from ai_dev_loop.scheduler.application.codex_rollout import (
+    FrozenSessionRollout,
+    RecoveredTask,
+    freeze_authenticated_rollout,
+    inspect_authenticated_prefixes,
+)
+from ai_dev_loop.scheduler.domain.codex_usage import (
+    RolloutInterval,
+    RolloutPrefix,
+    difference,
+    merge_snapshot,
+    reconcile_complete_turn_amount,
+    session_key,
+)
+from ai_dev_loop.scheduler.domain.token_usage import ProviderNativeUsage
+
+
+@dataclass
+class RecoveryAttempt:
+    """Internal recovery candidate. Session ids never leave this object."""
+
+    attempt_id: str
+    session_id: str | None
+    session: str | None
+    role: str | None
+    model: str | None
+    bootstrap: bool
+    previous_attempt_id: str | None
+    causal_order: int
+    endpoint: ProviderNativeUsage | None
+    closed: bool
+    stdout_turn: str | None
+    launch_at: str | None
+    completed_at: str | None
+    already_proven: bool
+    evidence_ok: bool = False
+    identity_ok: bool = True
+    recovered: bool = False
+    diagnostic: str | None = None
+    rollout: RolloutInterval | None = None
+    prefix: RolloutPrefix | None = None
+    recovered_end: ProviderNativeUsage | None = None
+    stdout_ambiguous: bool = False
+    launch_prefix: RolloutPrefix | None = None
+    scope: str | None = None
+
+
+@dataclass
+class SessionCut:
+    session_id: str
+    frozen: FrozenSessionRollout
+
+
+@dataclass
+class RecoveryCache:
+    """One confined walk per authenticated session for a single preview."""
+
+    cuts: dict[str, SessionCut] = field(default_factory=dict)
+    opens: int = 0
+    opened_ids: list[str] = field(default_factory=list)
+
+    def freeze(self, session_id: str, *, not_after: datetime | None) -> FrozenSessionRollout:
+        existing = self.cuts.get(session_id)
+        if existing is not None:
+            return existing.frozen
+        frozen = freeze_authenticated_rollout(session_id, not_after=not_after)
+        self.cuts[session_id] = SessionCut(session_id=session_id, frozen=frozen)
+        self.opens += 1
+        self.opened_ids.append(session_id)
+        return frozen
+
+    def revalidate(self) -> str | None:
+        for cut in self.cuts.values():
+            prefix = cut.frozen.prefix
+            if prefix is None:
+                continue
+            failed, conflict = inspect_authenticated_prefixes(cut.session_id, (prefix,))
+            if not conflict and failed:
+                conflict = "codex_rollout_corrupt"
+            if conflict:
+                return conflict
+        return None
+
+    def opaque_cuts(self) -> list[dict[str, object]]:
+        rows: list[dict[str, object]] = []
+        for cut in sorted(self.cuts.values(), key=lambda item: item.frozen.session_key):
+            prefix = cut.frozen.prefix
+            rows.append(
+                {
+                    "session_key": cut.frozen.session_key,
+                    "size": None if prefix is None else prefix.size,
+                    "sha256": None if prefix is None else prefix.sha256,
+                    "diagnostic": cut.frozen.diagnostic,
+                }
+            )
+        return rows
+
+
+def recover_codex_attempts(
+    attempts: list[RecoveryAttempt], cache: RecoveryCache | None = None
+) -> RecoveryCache:
+    """Match authenticated attempts to unique rollout tasks. Never use position alone."""
+    cache = cache or RecoveryCache()
+    grouped: dict[str, list[RecoveryAttempt]] = {}
+    for item in attempts:
+        if not item.session:
+            item.diagnostic = item.diagnostic or "codex_session_unverified"
+            continue
+        grouped.setdefault(item.session, []).append(item)
+    for session, chain in grouped.items():
+        chain.sort(key=lambda item: item.causal_order)
+        raw = _authenticated_raw_session(chain, session)
+        if raw is None:
+            for item in chain:
+                if not item.already_proven:
+                    item.diagnostic = item.diagnostic or "codex_session_unverified"
+            continue
+        not_after = _chain_cut(chain)
+        if not_after is None:
+            for item in chain:
+                if not item.already_proven:
+                    item.diagnostic = item.diagnostic or "codex_rollout_unverified"
+            continue
+        frozen = cache.freeze(raw, not_after=not_after)
+        if frozen.session_key != session:
+            for item in chain:
+                item.diagnostic = "codex_session_mismatch"
+            continue
+        if frozen.diagnostic and not frozen.tasks and not frozen.ambiguous_turns:
+            for item in chain:
+                if not item.already_proven:
+                    item.diagnostic = frozen.diagnostic
+                item.prefix = frozen.prefix
+            continue
+        _recover_chain(chain, frozen, raw)
+    return cache
+
+
+def _authenticated_raw_session(chain: list[RecoveryAttempt], session: str) -> str | None:
+    raws = {item.session_id for item in chain if item.session_id}
+    roles = {item.role for item in chain if item.role}
+    if len(raws) != 1 or len(roles) != 1:
+        return None
+    if any(
+        not item.evidence_ok or not item.identity_ok or item.session != session for item in chain
+    ):
+        return None
+    raw = next(iter(raws))
+    try:
+        if str(UUID(raw)) != raw or session_key(raw) != session:
+            return None
+    except ValueError:
+        return None
+    return raw
+
+
+def _chain_cut(chain: list[RecoveryAttempt]) -> datetime | None:
+    stamps: list[datetime] = []
+    for item in chain:
+        if not item.completed_at:
+            continue
+        try:
+            stamps.append(datetime.fromisoformat(item.completed_at))
+        except ValueError:
+            return None
+    return max(stamps) if stamps else None
+
+
+def _session_prefix_conflicts(raw: str, chain: list[RecoveryAttempt]) -> dict[str, str]:
+    owned = [(item, item.launch_prefix) for item in chain if item.launch_prefix is not None]
+    if not owned:
+        return {}
+    failed, conflict = inspect_authenticated_prefixes(raw, [prefix for _item, prefix in owned])
+    if conflict:
+        return {item.attempt_id: conflict for item, _prefix in owned}
+    failed_keys = {(prefix.size, prefix.sha256) for prefix in failed}
+    return {
+        item.attempt_id: "codex_rollout_corrupt"
+        for item, prefix in owned
+        if (prefix.size, prefix.sha256) in failed_keys
+    }
+
+
+def _recover_chain(chain: list[RecoveryAttempt], frozen: FrozenSessionRollout, raw: str) -> None:
+    tasks = list(frozen.tasks)
+    claimed: dict[str, str] = {}
+    matched: dict[str, RecoveredTask] = {}
+    roles = {item.role for item in chain if item.role}
+    if len(roles) != 1:
+        for item in chain:
+            item.diagnostic = "codex_session_mismatch"
+        return
+    prefix_conflicts = _session_prefix_conflicts(raw, chain)
+    rejected = {
+        "codex_counter_discontinuity",
+        "codex_invalid_counters",
+        "codex_scope_unverified",
+        "codex_scope_changed",
+        "codex_rollout_conflict",
+    }
+    for item in chain:
+        item.prefix = frozen.prefix
+        if item.diagnostic in rejected:
+            continue
+        prefix_conflict = prefix_conflicts.get(item.attempt_id)
+        if prefix_conflict:
+            item.diagnostic = prefix_conflict
+            if item.already_proven:
+                _reconcile_foreign_only(item, chain, tasks, matched)
+            continue
+        if item.stdout_turn and session_key(item.stdout_turn) in frozen.ambiguous_turns:
+            item.diagnostic = "codex_rollout_ambiguous"
+            continue
+        task = _match_task(item, chain, tasks, claimed, matched)
+        if task is None:
+            if item.already_proven:
+                _reconcile_proven(item, chain, tasks, matched, frozen)
+            elif not item.diagnostic:
+                item.diagnostic = frozen.diagnostic or "codex_rollout_unverified"
+            continue
+        if task.turn_key in frozen.ambiguous_turns:
+            item.diagnostic = "codex_rollout_ambiguous"
+            continue
+        claimed[task.turn_key] = item.attempt_id
+        matched[item.attempt_id] = task
+        _apply_match(item, task, chain, tasks, matched, frozen)
+
+
+def _match_task(
+    item: RecoveryAttempt,
+    chain: list[RecoveryAttempt],
+    tasks: list[RecoveredTask],
+    claimed: dict[str, str],
+    matched: dict[str, RecoveredTask],
+) -> RecoveredTask | None:
+    if item.stdout_ambiguous:
+        item.diagnostic = "codex_rollout_ambiguous"
+        return None
+    if not item.model:
+        item.diagnostic = item.diagnostic or "codex_rollout_unverified"
+        return None
+    if not item.launch_at or not item.completed_at:
+        item.diagnostic = item.diagnostic or "codex_rollout_unverified"
+        return None
+    if item.previous_attempt_id:
+        previous = next(
+            (other for other in chain if other.attempt_id == item.previous_attempt_id), None
+        )
+        if previous is None or previous.causal_order >= item.causal_order:
+            item.diagnostic = "codex_rollout_unverified"
+            return None
+    if item.stdout_turn:
+        key = session_key(item.stdout_turn)
+        found = [task for task in tasks if task.turn_key == key]
+        if len(found) != 1:
+            item.diagnostic = "codex_rollout_ambiguous" if found else "codex_rollout_unverified"
+            return None
+        task = found[0]
+        if task.turn_key in claimed:
+            item.diagnostic = "codex_rollout_ambiguous"
+            return None
+        if not _task_associates(item, task, allow_open=not item.closed):
+            item.diagnostic = item.diagnostic or "codex_rollout_unverified"
+            return None
+        return task
+    previous_task = _previous_matched(item, chain, matched)
+    next_task = _next_stdout_task(item, chain, tasks)
+    candidates = []
+    for task in tasks:
+        if task.turn_key in claimed:
+            continue
+        if previous_task is not None and not _task_after(previous_task, task):
+            continue
+        if next_task is not None and not _task_after(task, next_task):
+            continue
+        if _task_associates(item, task, allow_open=True):
+            candidates.append(task)
+    if len(candidates) != 1:
+        item.diagnostic = (
+            "codex_rollout_ambiguous" if len(candidates) > 1 else "codex_rollout_unverified"
+        )
+        return None
+    return candidates[0]
+
+
+def _task_associates(
+    item: RecoveryAttempt, task: RecoveredTask, *, allow_open: bool = False
+) -> bool:
+    if not task.model or task.model != item.model:
+        return False
+    if task.stop is None and not allow_open:
+        return False
+    if task.stop is None and item.closed:
+        return False
+    try:
+        launch = datetime.fromisoformat(item.launch_at or "")
+        completed = datetime.fromisoformat(item.completed_at or "")
+        start = datetime.fromisoformat(task.start)
+        stop = datetime.fromisoformat(task.stop) if task.stop else None
+        measured = datetime.fromisoformat(task.measured_at) if task.measured_at else None
+    except ValueError:
+        return False
+    if start < launch or start > completed:
+        return False
+    if stop is not None and (stop > completed or stop < launch):
+        return False
+    if task.count > 0:
+        if measured is None or measured < launch or measured > completed:
+            return False
+        if stop is None and measured > completed:
+            return False
+    elif stop is None and not allow_open:
+        return False
+    return True
+
+
+def _previous_matched(
+    item: RecoveryAttempt,
+    chain: list[RecoveryAttempt],
+    matched: dict[str, RecoveredTask],
+) -> RecoveredTask | None:
+    previous = None
+    for other in chain:
+        if other.causal_order >= item.causal_order:
+            break
+        if other.attempt_id in matched:
+            previous = matched[other.attempt_id]
+    return previous
+
+
+def _next_stdout_task(
+    item: RecoveryAttempt, chain: list[RecoveryAttempt], tasks: list[RecoveredTask]
+) -> RecoveredTask | None:
+    for other in chain:
+        if other.causal_order <= item.causal_order or not other.stdout_turn:
+            continue
+        key = session_key(other.stdout_turn)
+        found = [task for task in tasks if task.turn_key == key]
+        if len(found) == 1:
+            return found[0]
+    return None
+
+
+def _task_after(earlier: RecoveredTask, later: RecoveredTask) -> bool:
+    if earlier.prefix.size >= later.prefix.size:
+        return False
+    return not (earlier.stop and later.start and earlier.stop > later.start)
+
+
+def _foreign_after(previous: RecoveredTask, tasks: list[RecoveredTask]) -> bool:
+    for task in tasks:
+        if task.turn_key == previous.turn_key:
+            continue
+        if _task_after(previous, task):
+            return True
+    return False
+
+
+def _reconcile_foreign_only(
+    item: RecoveryAttempt,
+    chain: list[RecoveryAttempt],
+    tasks: list[RecoveredTask],
+    matched: dict[str, RecoveredTask],
+) -> None:
+    previous = _previous_matched(item, chain, matched)
+    if previous is not None and _foreign_after(previous, tasks):
+        item.diagnostic = item.diagnostic or "codex_rollout_attribution_gap"
+
+
+def _reconcile_proven(
+    item: RecoveryAttempt,
+    chain: list[RecoveryAttempt],
+    tasks: list[RecoveredTask],
+    matched: dict[str, RecoveredTask],
+    frozen: FrozenSessionRollout,
+) -> None:
+    del frozen
+    if item.stdout_ambiguous:
+        item.diagnostic = item.diagnostic or "codex_rollout_ambiguous"
+        return
+    current = None
+    if item.stdout_turn:
+        key = session_key(item.stdout_turn)
+        found = [task for task in tasks if task.turn_key == key]
+        if len(found) == 1 and _task_associates(item, found[0], allow_open=not item.closed):
+            current = found[0]
+            matched[item.attempt_id] = current
+        elif len(found) == 1:
+            item.diagnostic = item.diagnostic or "codex_rollout_unverified"
+            return
+        if current is not None and current.end is not None and item.endpoint is not None:
+            if item.scope == "turn":
+                if current.count <= 0:
+                    if current.global_gap or current.trailing_gap:
+                        item.diagnostic = item.diagnostic or "codex_rollout_global_gap"
+                    return
+                gap = _surrounding_gap(item, current, chain, tasks, matched)
+                partial = gap or current.global_gap
+                demonstrated = _turn_rollout_amount(
+                    item,
+                    current,
+                    base=current.base,
+                    gap=partial,
+                )
+                if demonstrated is None:
+                    return
+                try:
+                    item.endpoint = (
+                        reconcile_complete_turn_amount(item.endpoint, demonstrated)
+                        if partial
+                        else merge_snapshot(item.endpoint, demonstrated)
+                    )
+                except ValueError:
+                    item.diagnostic = "codex_rollout_conflict"
+                    item.endpoint = None
+                    return
+            else:
+                try:
+                    item.endpoint = merge_snapshot(item.endpoint, current.end)
+                except ValueError:
+                    item.diagnostic = "codex_rollout_conflict"
+                    return
+                if current.count <= 0:
+                    if _surrounding_gap(item, current, chain, tasks, matched):
+                        item.diagnostic = item.diagnostic or "codex_rollout_attribution_gap"
+                    return
+    previous = _previous_matched(item, chain, matched)
+    current = current or matched.get(item.attempt_id)
+    if current is not None and _surrounding_gap(item, current, chain, tasks, matched):
+        item.diagnostic = item.diagnostic or "codex_rollout_attribution_gap"
+        return
+    if previous is not None and current is not None and _foreign_between(previous, current, tasks):
+        if not _has_local_proof(current):
+            item.diagnostic = item.diagnostic or "codex_rollout_attribution_gap"
+        return
+    if previous is not None and current is None and _foreign_after(previous, tasks):
+        item.diagnostic = item.diagnostic or "codex_rollout_attribution_gap"
+
+
+def _apply_match(
+    item: RecoveryAttempt,
+    task: RecoveredTask,
+    chain: list[RecoveryAttempt],
+    tasks: list[RecoveredTask],
+    matched: dict[str, RecoveredTask],
+    frozen: FrozenSessionRollout,
+) -> None:
+    foreign = _surrounding_gap(item, task, chain, tasks, matched)
+    local_proof = _has_local_proof(task)
+    if task.end is None or task.count <= 0:
+        if item.already_proven and item.endpoint is not None:
+            if foreign or task.global_gap or task.trailing_gap:
+                item.diagnostic = (
+                    "codex_rollout_global_gap"
+                    if task.global_gap or task.trailing_gap
+                    else "codex_rollout_attribution_gap"
+                )
+            return
+        if foreign:
+            item.diagnostic = "codex_rollout_attribution_gap"
+        elif not item.already_proven:
+            item.diagnostic = frozen.diagnostic or "codex_rollout_unverified"
+        return
+    demonstrated = _demonstrated_local_increment(task)
+    if task.global_gap and demonstrated is None:
+        if task.closed and task.end is not None:
+            _preserve_closed_endpoint(
+                item,
+                task,
+                frozen,
+                diagnostic="codex_rollout_global_gap",
+            )
+            return
+        if not item.already_proven:
+            item.diagnostic = "codex_rollout_global_gap"
+            return
+    if foreign and not local_proof and not item.already_proven:
+        if task.closed and task.end is not None:
+            _preserve_closed_endpoint(
+                item,
+                task,
+                frozen,
+                diagnostic="codex_rollout_attribution_gap",
+            )
+            return
+        if not item.already_proven:
+            item.diagnostic = "codex_rollout_attribution_gap"
+            return
+    endpoint = task.end
+    if item.endpoint is not None and item.scope != "turn":
+        try:
+            endpoint = merge_snapshot(item.endpoint, task.end)
+        except ValueError:
+            item.diagnostic = "codex_rollout_conflict"
+            return
+    previous_item = _previous_attempt(item, chain)
+    previous_task = matched.get(previous_item.attempt_id) if previous_item is not None else None
+    unmatched_predecessor = previous_item is not None and previous_task is None
+    stale_counterless = previous_task is not None and previous_task.count <= 0
+    previous_open = previous_task is not None and not previous_task.closed
+    authenticated_base = (
+        previous_task.end
+        if previous_task is not None and previous_task.end is not None
+        else (_zero() if item.bootstrap else None)
+    )
+    base = (
+        authenticated_base
+        if unmatched_predecessor or (not item.bootstrap and previous_task is None)
+        else (task.base if task.base is not None else (_zero() if item.bootstrap else None))
+    )
+    reconciled = None
+    if previous_item is not None and _stdout_baseline_ready(
+        previous_item, foreign=foreign, task=task
+    ):
+        reconciled = _session_cumulative_through(previous_item, chain)
+        if item.scope != "turn" and previous_item.scope == "turn":
+            reconciled = None
+    reconstructed_incompatible = reconciled is not None and not _compatible_session_baseline(
+        reconciled, task.end
+    )
+    if (
+        reconciled is not None
+        and not reconstructed_incompatible
+        and (base is None or stale_counterless or _baseline_is_older(base, reconciled))
+    ):
+        base = reconciled
+    stale_without_baseline = stale_counterless and reconciled is None and not item.bootstrap
+    untrusted_predecessor = (
+        previous_open
+        or stale_without_baseline
+        or reconstructed_incompatible
+        or unmatched_predecessor
+    )
+    if reconstructed_incompatible and not local_proof:
+        if item.already_proven and item.scope == "turn":
+            return
+        if task.closed and task.end is not None:
+            _preserve_closed_endpoint(
+                item,
+                task,
+                frozen,
+                diagnostic="codex_counter_discontinuity",
+            )
+            return
+        item.diagnostic = "codex_counter_discontinuity"
+        return
+    if untrusted_predecessor and not local_proof:
+        if item.already_proven and item.scope == "turn":
+            return
+        if task.closed and task.end is not None:
+            _preserve_closed_endpoint(
+                item,
+                task,
+                frozen,
+                diagnostic="codex_rollout_attribution_gap",
+            )
+            return
+        if not item.already_proven:
+            item.diagnostic = "codex_rollout_attribution_gap"
+            return
+    first_last = task.first_last or (task.last_local if task.count == 1 else None)
+    first_span_ok = True
+    disputed_first_last = False
+    if (
+        first_last is not None
+        and task.first_local is not None
+        and base is not None
+        and (first_last.input_tokens or first_last.output_tokens)
+    ):
+        try:
+            first_span = difference(task.first_local, base)
+            difference(first_span, first_last)
+        except ValueError:
+            first_span_ok = False
+    if (
+        task.last_local is not None
+        and task.end is not None
+        and base is not None
+        and (task.last_local.input_tokens or task.last_local.output_tokens)
+        and first_span_ok
+    ):
+        try:
+            reconstructed = difference(task.end, base)
+            difference(reconstructed, task.last_local)
+        except ValueError:
+            first_span_ok = False
+    if not first_span_ok:
+        if task.count > 1 and task.first_local is not None and _has_local_proof(task):
+            base = task.first_local
+            untrusted_predecessor = True
+            disputed_first_last = True
+        elif item.already_proven and item.scope == "turn":
+            return
+        elif task.closed and task.end is not None:
+            _preserve_closed_endpoint(
+                item,
+                task,
+                frozen,
+                diagnostic="codex_counter_discontinuity",
+            )
+            return
+        else:
+            item.diagnostic = "codex_counter_discontinuity"
+            item.endpoint = None
+            item.recovered = False
+            return
+    if disputed_first_last:
+        pass
+    elif (foreign or task.global_gap or untrusted_predecessor) and local_proof:
+        try:
+            if foreign and task.count > 1 and task.first_local is not None:
+                # Proven stdout keeps the in-task span. Missing stdout may
+                # keep an authenticated first last-usage after the foreign task.
+                if task.local_base is not None and not item.already_proven:
+                    base = task.local_base
+                else:
+                    base = task.first_local
+            elif task.local_base is not None:
+                base = task.local_base
+            elif task.count == 1 and task.last_local is not None and task.end is not None:
+                base = difference(task.end, task.last_local)
+            elif task.count > 1 and task.first_local is not None:
+                base = task.first_local
+        except ValueError:
+            item.diagnostic = "codex_rollout_attribution_gap"
+            return
+    if base is None:
+        if not item.already_proven:
+            item.diagnostic = "codex_rollout_unverified"
+        elif foreign:
+            item.diagnostic = "codex_rollout_attribution_gap"
+        return
+    try:
+        demonstrated = (
+            difference(task.end, base)
+            if disputed_first_last and task.end is not None
+            else (
+                _turn_rollout_amount(
+                    item,
+                    task,
+                    base=base,
+                    gap=foreign or task.global_gap or untrusted_predecessor,
+                )
+                if item.scope == "turn"
+                else (
+                    _demonstrated_local_increment(task)
+                    if untrusted_predecessor
+                    else difference(endpoint, base)
+                )
+            )
+        )
+        if demonstrated is None:
+            raise ValueError("missing turn amount")
+    except ValueError:
+        item.diagnostic = "codex_rollout_attribution_gap"
+        return
+    if item.already_proven and item.scope == "turn" and item.endpoint is not None:
+        try:
+            item.endpoint = (
+                reconcile_complete_turn_amount(item.endpoint, demonstrated)
+                if foreign or task.global_gap or untrusted_predecessor
+                else merge_snapshot(item.endpoint, demonstrated)
+            )
+        except ValueError:
+            item.diagnostic = "codex_rollout_conflict"
+            item.endpoint = None
+            return
+    closed = bool(task.closed and task.stop)
+    complete = (
+        closed
+        and not foreign
+        and not task.global_gap
+        and not untrusted_predecessor
+        and not (task.trailing_gap and task.count <= 0)
+    )
+    try:
+        interval = RolloutInterval(
+            session_key=frozen.session_key,
+            turn_key=task.turn_key,
+            prefix=task.prefix,
+            prior=task.prior,
+            start=task.start,
+            stop=task.stop or task.measured_at or item.completed_at or task.start,
+            count=task.count,
+            first_local=task.first_local if task.count > 1 else None,
+            base=base,
+            end=task.end if item.scope == "turn" else endpoint,
+            complete=complete,
+            closed_after_gap=True
+            if closed
+            and (
+                foreign
+                or task.global_gap
+                or untrusted_predecessor
+                or (task.trailing_gap and task.count <= 0)
+            )
+            else None,
+        )
+    except ValueError:
+        item.diagnostic = "codex_rollout_unverified"
+        return
+    item.rollout = interval
+    item.recovered_end = interval.end
+    coverage_gap = foreign or task.global_gap or untrusted_predecessor
+    gap_code = (
+        "codex_rollout_global_gap"
+        if task.global_gap
+        else "codex_rollout_attribution_gap"
+        if coverage_gap
+        else None
+    )
+    if item.already_proven:
+        if item.scope != "turn":
+            item.endpoint = endpoint
+        if coverage_gap and not local_proof:
+            item.diagnostic = gap_code
+        return
+    if item.scope == "turn":
+        item.endpoint = demonstrated
+        item.closed = interval.endpoint_closed
+        item.recovered = True
+        item.diagnostic = gap_code
+        return
+    item.endpoint = endpoint
+    item.closed = interval.endpoint_closed
+    item.recovered = True
+    item.diagnostic = gap_code if coverage_gap and not local_proof else None
+    del demonstrated
+
+
+def _demonstrated_local_increment(task: RecoveredTask) -> ProviderNativeUsage | None:
+    if task.end is None or task.count <= 0:
+        return None
+    if task.local_base is not None:
+        try:
+            return difference(task.end, task.local_base)
+        except ValueError:
+            return None
+    if task.count == 1 and task.last_local is not None:
+        return task.last_local
+    if task.count > 1 and task.first_local is not None:
+        try:
+            return difference(task.end, task.first_local)
+        except ValueError:
+            return None
+    return None
+
+
+def _has_local_proof(task: RecoveredTask) -> bool:
+    increment = _demonstrated_local_increment(task)
+    return increment is not None
+
+
+def _turn_rollout_amount(
+    item: RecoveryAttempt,
+    task: RecoveredTask,
+    *,
+    base: ProviderNativeUsage | None = None,
+    gap: bool = False,
+) -> ProviderNativeUsage | None:
+    if task.end is None:
+        return None
+    demonstrated = _demonstrated_local_increment(task)
+    if gap or task.global_gap:
+        return demonstrated
+    chosen = base if base is not None else task.base
+    if chosen is None and item.bootstrap:
+        chosen = _zero()
+    if chosen is not None:
+        try:
+            whole = difference(task.end, chosen)
+        except ValueError:
+            return demonstrated
+        if (
+            task.last_local is not None
+            and item.already_proven
+            and item.endpoint is not None
+            and task.last_local == item.endpoint
+            and task.last_local != whole
+        ):
+            # Turn stdout and last usage agree; do not replace them with a
+            # session jump that includes unmeasured consumption.
+            return task.last_local
+        return whole
+    if task.count == 1 and task.last_local is not None:
+        return task.last_local
+    if demonstrated is not None:
+        return demonstrated
+    return None
+
+
+def _foreign_before(current: RecoveredTask, tasks: list[RecoveredTask]) -> bool:
+    for task in tasks:
+        if task.turn_key == current.turn_key:
+            continue
+        if task.prefix.size < current.prefix.size and (
+            task.stop is None or current.start is None or task.stop <= current.start
+        ):
+            return True
+    return False
+
+
+def _surrounding_gap(
+    item: RecoveryAttempt,
+    task: RecoveredTask,
+    chain: list[RecoveryAttempt],
+    tasks: list[RecoveredTask],
+    matched: dict[str, RecoveredTask],
+) -> bool:
+    previous = _previous_matched(item, chain, matched)
+    if previous is not None and _foreign_between(previous, task, tasks):
+        return True
+    if previous is not None and _unmatched_between(item, chain, matched):
+        return True
+    previous_item = _previous_attempt(item, chain)
+    if previous_item is not None and previous is None:
+        return True
+    if item.bootstrap and _foreign_before(task, tasks):
+        return True
+    # Trailing activity after a counted close does not rewrite that interval.
+    return bool(task.trailing_gap and task.count <= 0)
+
+
+def _unmatched_between(
+    item: RecoveryAttempt,
+    chain: list[RecoveryAttempt],
+    matched: dict[str, RecoveredTask],
+) -> bool:
+    previous_order = None
+    for other in chain:
+        if other.causal_order >= item.causal_order:
+            break
+        if other.attempt_id in matched:
+            previous_order = other.causal_order
+    if previous_order is None:
+        return False
+    return any(
+        previous_order < other.causal_order < item.causal_order and other.attempt_id not in matched
+        for other in chain
+    )
+
+
+def _foreign_between(
+    previous: RecoveredTask, current: RecoveredTask, tasks: list[RecoveredTask]
+) -> bool:
+    for task in tasks:
+        if task.turn_key in {previous.turn_key, current.turn_key}:
+            continue
+        if _task_after(previous, task) and _task_after(task, current):
+            return True
+    return False
+
+
+def _previous_attempt(
+    item: RecoveryAttempt, chain: list[RecoveryAttempt]
+) -> RecoveryAttempt | None:
+    if not item.previous_attempt_id:
+        return None
+    return next((other for other in chain if other.attempt_id == item.previous_attempt_id), None)
+
+
+def _stdout_baseline_ready(
+    previous: RecoveryAttempt | None, *, foreign: bool, task: RecoveredTask
+) -> bool:
+    if previous is None or foreign or task.global_gap or task.trailing_gap:
+        return False
+    return bool(
+        previous.closed
+        and previous.endpoint is not None
+        and previous.diagnostic is None
+        and previous.identity_ok
+        and previous.evidence_ok
+    )
+
+
+def _preserve_closed_endpoint(
+    item: RecoveryAttempt,
+    task: RecoveredTask,
+    frozen: FrozenSessionRollout,
+    *,
+    diagnostic: str,
+) -> None:
+    item.closed = True
+    item.recovered = False
+    item.diagnostic = diagnostic
+    if item.scope == "turn":
+        # A stored session cumulative is a boundary, not a turn contribution.
+        item.endpoint = None
+        item.recovered_end = task.end
+        return
+    end = task.end
+    if end is None:
+        return
+    item.endpoint = end
+    base = task.base if task.base is not None else (_zero() if item.bootstrap else None)
+    if base is None:
+        return
+    try:
+        item.rollout = RolloutInterval(
+            session_key=frozen.session_key,
+            turn_key=task.turn_key,
+            prefix=task.prefix,
+            prior=task.prior,
+            start=task.start,
+            stop=task.stop or task.measured_at or item.completed_at or task.start,
+            count=task.count,
+            first_local=task.first_local if task.count > 1 else None,
+            base=base,
+            end=end,
+            complete=False,
+            closed_after_gap=True,
+        )
+        item.recovered_end = end
+    except ValueError:
+        item.rollout = None
+
+
+def _attempt_complete(other: RecoveryAttempt) -> bool:
+    return bool(
+        other.endpoint is not None
+        and other.closed
+        and other.diagnostic is None
+        and other.identity_ok
+        and other.evidence_ok
+    )
+
+
+def _session_cumulative_through(
+    previous: RecoveryAttempt, chain: list[RecoveryAttempt]
+) -> ProviderNativeUsage | None:
+    cumulative: ProviderNativeUsage | None = None
+    for other in chain:
+        if other.causal_order > previous.causal_order:
+            break
+        if other.scope == "turn":
+            endpoint = other.endpoint
+            if not _attempt_complete(other) or endpoint is None:
+                return None
+            if cumulative is None:
+                if not other.bootstrap:
+                    return None
+                cumulative = endpoint
+            else:
+                try:
+                    cumulative = _sum_native(cumulative, endpoint)
+                except ValueError:
+                    return None
+            continue
+        if not _attempt_complete(other):
+            # A later authenticated session cumulative may restart subtraction.
+            cumulative = None
+            continue
+        cumulative = other.endpoint
+    return cumulative
+
+
+def _compatible_session_baseline(
+    baseline: ProviderNativeUsage, end: ProviderNativeUsage | None
+) -> bool:
+    if end is None:
+        return False
+    try:
+        difference(end, baseline)
+    except ValueError:
+        return False
+    return True
+
+
+def _baseline_is_older(current: ProviderNativeUsage, candidate: ProviderNativeUsage) -> bool:
+    try:
+        delta = difference(candidate, current)
+    except ValueError:
+        return False
+    return bool(delta.input_tokens or delta.output_tokens or delta.total_tokens)
+
+
+def _sum_native(left: ProviderNativeUsage, right: ProviderNativeUsage) -> ProviderNativeUsage:
+    def add(first: int | None, second: int | None) -> int | None:
+        if first is None or second is None:
+            return None
+        return first + second
+
+    summed = ProviderNativeUsage(
+        input_tokens=add(left.input_tokens, right.input_tokens),
+        output_tokens=add(left.output_tokens, right.output_tokens),
+        cache_read_tokens=add(left.cache_read_tokens, right.cache_read_tokens),
+        cache_write_tokens=add(left.cache_write_tokens, right.cache_write_tokens),
+        total_tokens=add(left.total_tokens, right.total_tokens),
+        reasoning_tokens=add(left.reasoning_tokens, right.reasoning_tokens),
+        cached_input_tokens=add(left.cached_input_tokens, right.cached_input_tokens),
+        cache_write_input_tokens=add(left.cache_write_input_tokens, right.cache_write_input_tokens),
+        reasoning_output_tokens=add(left.reasoning_output_tokens, right.reasoning_output_tokens),
+    )
+    difference(summed, left)
+    return summed
+
+
+def _zero() -> ProviderNativeUsage:
+    return ProviderNativeUsage(
+        input_tokens=0,
+        output_tokens=0,
+        cache_read_tokens=None,
+        cache_write_tokens=None,
+        total_tokens=0,
+        reasoning_tokens=None,
+        cached_input_tokens=0,
+        cache_write_input_tokens=0,
+        reasoning_output_tokens=0,
+    )

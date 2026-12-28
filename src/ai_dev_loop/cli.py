@@ -558,6 +558,13 @@ def scheduler_usage_recalculate_command(
         int,
         typer.Option("--max-attempts", help="Maximum attempts visited while inventorying."),
     ] = 100000,
+    include_codex_rollouts: Annotated[
+        bool,
+        typer.Option(
+            "--include-codex-rollouts",
+            help="Recover demonstrable Codex increments from ledger-bound session rollouts.",
+        ),
+    ] = False,
     output: OutputOption = DEFAULT_OUTPUT,
 ) -> None:
     """Preview, publish, resume, or revert historical token recalculation."""
@@ -573,6 +580,7 @@ def scheduler_usage_recalculate_command(
             batch_size=batch_size,
             offset=offset,
             max_attempts=max_attempts,
+            include_codex_rollouts=include_codex_rollouts,
         )
         result = run_usage_recalculate(request)
         typer.echo(render_recalculate_report(result, output=output.value), nl=False)

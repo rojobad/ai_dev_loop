@@ -211,7 +211,13 @@ def materialize(
         not items
         and key
         and outcome.get("usage_rollout_error")
-        in ("codex_rollout_budget", "codex_rollout_unverified")
+        in (
+            "codex_rollout_budget",
+            "codex_rollout_unverified",
+            "codex_rollout_missing",
+            "codex_rollout_unsafe",
+            "codex_rollout_corrupt",
+        )
     ):
         diagnostic = str(outcome["usage_rollout_error"])
     if (

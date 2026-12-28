@@ -117,6 +117,10 @@ class StoppedRolloutV1(_Payload):
             "codex_rollout_unverified",
             "codex_rollout_global_gap",
             "codex_rollout_attribution_gap",
+            "codex_rollout_missing",
+            "codex_rollout_unsafe",
+            "codex_rollout_corrupt",
+            "codex_rollout_conflict",
         ]
         | None
     ) = None
@@ -254,6 +258,25 @@ def merge_snapshot(left: ProviderNativeUsage, right: ProviderNativeUsage) -> Pro
     return merged
 
 
+def reconcile_complete_turn_amount(
+    proven: ProviderNativeUsage, demonstrated: ProviderNativeUsage
+) -> ProviderNativeUsage:
+    """Keep complete turn stdout when a partial local proof is a compatible subset."""
+    try:
+        return merge_snapshot(proven, demonstrated)
+    except ValueError:
+        same_totals = (
+            proven.input_tokens == demonstrated.input_tokens
+            and proven.output_tokens == demonstrated.output_tokens
+            and proven.total_tokens == demonstrated.total_tokens
+        )
+        if same_totals:
+            raise ValueError("conflicting Codex snapshots") from None
+        residual = difference(proven, demonstrated)
+        _normalize(residual)
+        return proven
+
+
 def difference(current: ProviderNativeUsage, previous: ProviderNativeUsage) -> ProviderNativeUsage:
     _normalize(previous)
     _normalize(current)
@@ -285,6 +308,17 @@ def endpoint(values: list[ProviderNativeUsage], scope: Scope) -> ProviderNativeU
     return total
 
 
+def _previous_endpoint_ready(previous: CodexBoundary | None) -> bool:
+    if previous is None or not previous.value or not previous.closed:
+        return False
+    return previous.diagnostic in {
+        None,
+        "codex_rollout_global_gap",
+        "codex_rollout_attribution_gap",
+        "codex_counter_discontinuity",
+    }
+
+
 def attribute(
     current: CodexBoundary,
     previous: CodexBoundary | None,
@@ -304,12 +338,22 @@ def attribute(
         )
 
     value = current.value
-    if (
+    turn_gap = (
+        current.scope == "turn"
+        and value is not None
+        and current.rollout is None
+        and current.diagnostic in {"codex_rollout_attribution_gap", "codex_rollout_global_gap"}
+    )
+    if turn_gap:
+        complete = False
+    elif (
         current.diagnostic
         or value is None
         or not current.session_key
         or current.scope == "unverified"
     ):
+        return revision(current.diagnostic or "codex_missing_boundary")
+    if value is None or not current.session_key or current.scope == "unverified":
         return revision(current.diagnostic or "codex_missing_boundary")
     if previous and previous.session_key:
         if (
@@ -363,17 +407,40 @@ def attribute(
                 # An old session snapshot cannot close the immediately
                 # preceding scheduler attempt. Keep the new endpoint for
                 # successors, but charge only a measured in-task difference.
-                if not current.bootstrap and (
-                    not previous or not previous.value or not previous.closed or previous.diagnostic
-                ):
+                if not current.bootstrap and not _previous_endpoint_ready(previous):
                     first = current.rollout.first_local
                     # Repeated quota notifications at one endpoint cannot
                     # prove a zero-cost retry across an unmeasured interval.
-                    if first is None or (
+                    if first is None:
+                        # A single measurement after a gap may still carry
+                        # last-usage proof in its local base. A preserved
+                        # cumulative endpoint without that proof stays unknown.
+                        if (
+                            current.diagnostic is None
+                            and (current.rollout.closed_after_gap or not current.rollout.complete)
+                            and (
+                                base.input_tokens != value.input_tokens
+                                or base.output_tokens != value.output_tokens
+                            )
+                        ):
+                            first = base
+                        else:
+                            return revision("codex_boundary_gap")
+                    elif (
                         first.input_tokens == value.input_tokens
                         and first.output_tokens == value.output_tokens
                     ):
                         return revision("codex_boundary_gap")
+                    elif (
+                        (current.rollout.closed_after_gap or not current.rollout.complete)
+                        and base.input_tokens is not None
+                        and first.input_tokens is not None
+                        and base.input_tokens <= first.input_tokens
+                        and (base.output_tokens or 0) <= (first.output_tokens or 0)
+                    ):
+                        # Keep a demonstrated local base that precedes the first
+                        # in-task checkpoint, including last-usage proof.
+                        first = base
                     base = first
                     complete = False
                 if previous and previous.value:
@@ -394,9 +461,7 @@ def attribute(
         elif (
             not previous
             or not previous.session_key
-            or not previous.closed
-            or not previous.value
-            or previous.diagnostic
+            or not _previous_endpoint_ready(previous)
             or (
                 previous_revision is not None
                 and previous_revision.diagnostic
@@ -410,6 +475,8 @@ def attribute(
         ):
             return revision("codex_boundary_gap")
         else:
+            if previous is None or previous.value is None:
+                return revision("codex_boundary_gap")
             base = previous.value
             if current.fallback_base is not None:
                 try:
@@ -422,8 +489,11 @@ def attribute(
                 value = difference(value, base)
             except ValueError:
                 return revision("codex_counter_discontinuity")
+    diagnostic = None if complete else "codex_partial_boundary"
+    if turn_gap and current.diagnostic:
+        diagnostic = current.diagnostic
     return revision(
-        None if complete else "codex_partial_boundary",
+        diagnostic,
         CodexContribution(
             availability="known" if complete else "partial",
             native=value,

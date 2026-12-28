@@ -264,6 +264,13 @@ Por defecto, la CLI no imprime:
 
 Los artefactos crudos se guardan localmente con permisos restrictivos cuando el filesystem lo permite.
 
+La recuperación histórica de Codex solo lee la sesión autenticada del
+ledger, con raíz privada, archivo regular de un enlace y sin seguir
+symlinks. El operador puede inspeccionar modos como `0700`/`0600` frente
+a una réplica `0775`/`0664`; el producto no cambia permisos. Un
+diagnóstico `codex_rollout_unsafe` o `codex_rollout_missing` no sustituye
+la evidencia ni autoriza a relajar el lector.
+
 El diagnóstico de resume SDK sin progreso nombra la categoría y la siguiente acción.
 No imprime el mensaje nativo, no muestra IDs de run o sesión completos y no afirma
 que la causa haya sido la red.

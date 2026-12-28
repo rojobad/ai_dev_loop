@@ -79,7 +79,9 @@ $XDG_STATE_HOME/ai_dev_loop/
   `user_version` y no altera hechos, observaciones ni revisiones. El recibo
   explica por intento la clasificación, la cifra original, el acumulado
   observado, la corregida conocida, las exclusiones, los diagnósticos y
-  la evidencia que falta. El original histórico no se colapsa al último
+  la evidencia que falta. `--include-codex-rollouts` añade la lectura
+  confinada de las sesiones autenticadas y separa el incremento ya
+  probado del recuperado. Sin esa opción no abre esos árboles. El original histórico no se colapsa al último
   extremo observado cuando el alcance corregido no se puede acreditar.
   Autentica el digest, el objeto de estado y la identidad del
   checkpoint del run antes de atribuir proyecto o secuencia, y comprueba

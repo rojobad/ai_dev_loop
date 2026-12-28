@@ -214,7 +214,9 @@ de fechas permanecen los de DUX-06/09. Una restauración de solo el archivo
 SQLite conserva esos alcances y estos números; no añade un control Apply ni
 reconstruye prompts. `scheduler usage-recalculate --all --check` es una
 vista previa administrativa aparte: no cambia las lecturas públicas ni la
-presentación del Dashboard. Tras `--apply`, las mismas lecturas SQLite
+presentación del Dashboard. `--include-codex-rollouts` solo afecta esa
+vista previa y la publicación versionada; las consultas del Dashboard
+siguen leyendo SQLite. Tras `--apply`, las mismas lecturas SQLite
 usan la revisión publicada, conservan modelo, rol, etapa, categorías
 y cobertura, y fallan cerrado si la evidencia seleccionada no
 autentica. DUX-06/09, cohortes y el formato de fechas permanecen

@@ -17,6 +17,7 @@ from ai_dev_loop.scheduler.domain.token_usage import (
 from ai_dev_loop.scheduler.domain.usage_facts import canonical_sha256
 from ai_dev_loop.scheduler.domain.usage_recalculate import (
     HISTORY_RECALCULATE_VERSION,
+    RecalculateAlgorithm,
     RecalculateAttempt,
 )
 
@@ -31,7 +32,7 @@ class _PublicationModel(BaseModel):
 
 class PublicationReceipt(_PublicationModel):
     schema_version: Literal[1] = 1
-    algorithm_version: Literal["history-recalculate-v1"] = HISTORY_RECALCULATE_VERSION
+    algorithm_version: RecalculateAlgorithm = HISTORY_RECALCULATE_VERSION
     mode: PublicationMode
     scope: Literal["all"] = "all"
     job_id: str | None = None
@@ -50,7 +51,10 @@ class PublicationReceipt(_PublicationModel):
     inventory_complete: StrictBool = False
 
 
-def attempt_set_digest(attempts: tuple[RecalculateAttempt, ...] | list[RecalculateAttempt]) -> str:
+def attempt_set_digest(
+    attempts: tuple[RecalculateAttempt, ...] | list[RecalculateAttempt],
+    algorithm_version: str = HISTORY_RECALCULATE_VERSION,
+) -> str:
     payload = [
         {
             "attempt_id": item.attempt_id,
@@ -61,7 +65,7 @@ def attempt_set_digest(attempts: tuple[RecalculateAttempt, ...] | list[Recalcula
         }
         for item in sorted(attempts, key=lambda value: (value.run_id, value.attempt_id))
     ]
-    return canonical_sha256({"algorithm_version": HISTORY_RECALCULATE_VERSION, "attempts": payload})
+    return canonical_sha256({"algorithm_version": algorithm_version, "attempts": payload})
 
 
 def revision_digest(
@@ -73,10 +77,11 @@ def revision_digest(
     previous_revision_id: str | None,
     membership_digest: str,
     payload_digest: str,
+    algorithm_version: str = HISTORY_RECALCULATE_VERSION,
 ) -> str:
     return canonical_sha256(
         {
-            "algorithm_version": HISTORY_RECALCULATE_VERSION,
+            "algorithm_version": algorithm_version,
             "proposal_digest": proposal_digest,
             "input_digest": input_digest,
             "base_revision": base_revision,

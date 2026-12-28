@@ -61,7 +61,9 @@ trabajo termine o se detenga de forma explícita. No lances agentes y no borres
 fuentes porque un job figure `completed`.
 
 `scheduler usage-recalculate --all --check` es una operación distinta: evalúa
-el histórico y emite una propuesta sin publicar. No sustituye al backfill de
+el histórico y emite una propuesta sin publicar. `--include-codex-rollouts`
+ensaya la recuperación de incrementos Codex demostrables sobre una copia
+aislada; no publica el histórico real ni cambia permisos de las sesiones. No sustituye al backfill de
 materialización y no escribe revisiones. Úsala sobre una copia aislada y
 checkpointed para separar cifras originales, extremos observados,
 corregidas conocidas, candidatos sin verificar y conflictos. El original
@@ -198,12 +200,22 @@ export HOME="$REHEARSAL_ROOT/home"
 export XDG_STATE_HOME="$REHEARSAL_ROOT/state"
 export XDG_CONFIG_HOME="$REHEARSAL_ROOT/config"
 export XDG_CACHE_HOME="$REHEARSAL_ROOT/cache"
+export CODEX_HOME="$REHEARSAL_ROOT/codex"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" \
-  "$XDG_STATE_HOME/ai_dev_loop/artifacts"
-chmod 700 "$XDG_STATE_HOME" "$XDG_STATE_HOME/ai_dev_loop"
+  "$XDG_STATE_HOME/ai_dev_loop/artifacts" \
+  "$CODEX_HOME/sessions"
+chmod 700 "$XDG_STATE_HOME" "$XDG_STATE_HOME/ai_dev_loop" \
+  "$CODEX_HOME" "$CODEX_HOME/sessions"
+# El lector honra CODEX_HOME heredado aunque HOME y XDG ya estén aislados.
+python -c "import os; from pathlib import Path; root=Path(os.environ['REHEARSAL_ROOT']).resolve(); home=Path(os.environ['CODEX_HOME']).resolve(); assert home == root / 'codex' and home.is_relative_to(root)"
 # COPY es el directorio de la copia checkpointed: engine.sqlite3 y artifacts/.
+# Copia solo rollouts sintéticos de esa copia; no copies sesiones, auth ni secretos del operador.
 cp COPY/engine.sqlite3 "$XDG_STATE_HOME/ai_dev_loop/engine.sqlite3"
 cp -a COPY/artifacts/. "$XDG_STATE_HOME/ai_dev_loop/artifacts/"
+if [ -d COPY/codex-sessions ]; then
+  cp -a COPY/codex-sessions/. "$CODEX_HOME/sessions/"
+  chmod -R u=rwX,go= "$CODEX_HOME"
+fi
 python -c "from ai_dev_loop.scheduler.infrastructure.paths import default_engine_db_path, default_artifact_root; print(default_engine_db_path()); print(default_artifact_root())"
 # Las dos rutas impresas deben ser
 # $XDG_STATE_HOME/ai_dev_loop/engine.sqlite3 y
@@ -212,8 +224,15 @@ python -c "from ai_dev_loop.scheduler.infrastructure.sqlite_store import SqliteS
 sqlite3 "$XDG_STATE_HOME/ai_dev_loop/engine.sqlite3" "PRAGMA wal_checkpoint(TRUNCATE);"
 sqlite3 "$XDG_STATE_HOME/ai_dev_loop/engine.sqlite3" "PRAGMA user_version;"
 sqlite3 "$XDG_STATE_HOME/ai_dev_loop/engine.sqlite3" "SELECT job_id, status, batch_size, max_attempts, proposal_digest FROM scheduler_usage_recalculate_jobs;"
+# Alternativa A · history-recalculate-v1. No reutilices SHA256_V1 con --include-codex-rollouts.
 ai_dev_loop scheduler usage-recalculate --all --check --output json
-ai_dev_loop scheduler usage-recalculate --all --apply --expected-digest SHA256 --output json
+ai_dev_loop scheduler usage-recalculate --all --apply --expected-digest SHA256_V1 --output json
+# Alternativa B · history-recalculate-codex-rollouts-v1. Verifica CODEX_HOME y toma SHA256_ROLLOUTS
+# sobre la misma selección activa. No apliques A y B en secuencia sobre la misma copia:
+# apply de A cambia la selección y invalida un digest de rollouts obtenido antes.
+# Si la selección cambió, ejecuta de nuevo --check y usa el digest fresco.
+ai_dev_loop scheduler usage-recalculate --all --check --include-codex-rollouts --output json
+ai_dev_loop scheduler usage-recalculate --all --apply --include-codex-rollouts --expected-digest SHA256_ROLLOUTS --output json
 ai_dev_loop scheduler usage-recalculate --resume JOB_ID --batch-size N --max-attempts N --output json
 ai_dev_loop scheduler usage RUN_ID --output json
 ai_dev_loop scheduler usage-recalculate --revert REVISION --expected-digest SHA256 --output json
@@ -221,11 +240,22 @@ ai_dev_loop scheduler usage-recalculate --revert REVISION --expected-digest SHA2
 
    El `python -c` del store abre esa copia ya colocada en el ledger
    aislado y la migra; no publica. `--check` no migra. Conserva el
-   mismo `HOME` y las mismas raíces XDG en todos los comandos de este
-   paso. Sustituye `COPY`, `SHA256`, `JOB_ID`, `N`, `RUN_ID` y
-   `REVISION` por los valores de esa copia. Los pasos 1, 2, 5 y 6 de
-   esta sección 7 son la ventana de producción y no usan este entorno
-   de ensayo.
+   mismo `HOME`, `CODEX_HOME` y las mismas raíces XDG en todos los
+   comandos de este paso. Un `CODEX_HOME` heredado del operador
+   seguiría abriendo sesiones ajenas aunque `HOME` y XDG ya apunten
+   al ensayo. Verifica la raíz sintética antes de cualquier check,
+   apply o resume con `--include-codex-rollouts`. `--resume` conserva
+   el modo y el digest congelados del trabajo; no cambies de
+   algoritmo al reanudar. Elige una sola alternativa de check/apply
+   por copia: v1 o rollouts. Aplicar v1 primero cambia la selección
+   activa; un `SHA256_ROLLOUTS` obtenido antes de ese apply deja de
+   coincidir y exige un preview nuevo. Verifica cada alternativa de
+   forma independiente sobre una copia sintética propia. Conserva los
+   originales de `COPY`. No copies `auth.json`, tokens, transcripciones
+   ni el árbol real de sesiones. Sustituye `COPY`, `SHA256_V1`,
+   `SHA256_ROLLOUTS`, `SHA256`, `JOB_ID`, `N`, `RUN_ID` y `REVISION`
+   por los valores de esa copia. Los pasos 1, 2, 5 y 6 de esta sección 7 son la ventana
+   de producción y no usan este entorno de ensayo.
 
    `--check` no migra. `--apply` tampoco migra: un ledger en esquema 23
    se rechaza sin cambiar autoridad ni `user_version`. La huella

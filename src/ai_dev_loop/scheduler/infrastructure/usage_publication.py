@@ -190,6 +190,7 @@ def load_publication_revision(
         previous_revision_id=previous,
         membership_digest=membership,
         payload_digest=canonical_sha256(payload),
+        algorithm_version=str(version["algorithm_version"]),
     )
     if expected_revision != revision_id:
         raise usage_statistics_corrupt()

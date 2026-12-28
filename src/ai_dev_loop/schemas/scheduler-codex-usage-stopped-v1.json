@@ -278,7 +278,11 @@
             "codex_rollout_budget",
             "codex_rollout_unverified",
             "codex_rollout_global_gap",
-            "codex_rollout_attribution_gap"
+            "codex_rollout_attribution_gap",
+            "codex_rollout_missing",
+            "codex_rollout_unsafe",
+            "codex_rollout_corrupt",
+            "codex_rollout_conflict"
           ],
           "type": "string"
         },
