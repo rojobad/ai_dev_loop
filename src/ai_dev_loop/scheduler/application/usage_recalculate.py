@@ -230,6 +230,7 @@ class _Draft:
     closed: bool = False
     diagnostic: str | None = None
     rollout: RolloutInterval | None = None
+    local_increment: ProviderNativeUsage | None = None
     observations: tuple[UsageObservationV1, ...] = ()
     status: str = ""
     technical_error: bool = False
@@ -2793,6 +2794,7 @@ def _apply_codex_rollout_recovery(drafts: list[_Draft], conn: sqlite3.Connection
                 launch_at=draft.launch_at,
                 completed_at=draft.completed_at,
                 already_proven=proven,
+                failed=draft.status == "failed",
                 evidence_ok=authenticated and raw is not None,
                 identity_ok=identity_ok,
                 diagnostic=draft.diagnostic,
@@ -2870,6 +2872,11 @@ def _apply_codex_rollout_recovery(drafts: list[_Draft], conn: sqlite3.Connection
                 draft.missing_evidence.append(code)
             if draft.diagnostic is None:
                 draft.diagnostic = code
+        if recovered.rollback_floor is not None:
+            draft.closed = False
+            draft.diagnostic = recovered.diagnostic
+            continue
+        draft.local_increment = recovered.local_increment
         if recovered.already_proven:
             if draft.extra.get("frozen_rollout_conflict"):
                 continue
@@ -3193,7 +3200,12 @@ def _apply_codex_session_deltas(
                 if bound.value is not None
                 and (
                     preserve_proven_stdout
-                    or (preserve_closed_endpoint and stdout_proven and local_proof)
+                    or (
+                        preserve_closed_endpoint
+                        and item.diagnostic != "codex_counter_discontinuity"
+                        and stdout_proven
+                        and local_proof
+                    )
                 )
                 else bound
             )
@@ -3229,7 +3241,8 @@ def _apply_codex_session_deltas(
                 revisions.get(item.previous_attempt_id) if item.previous_attempt_id else None
             )
             rebuilt = (
-                item.recovered
+                item.local_increment is not None
+                or item.recovered
                 or (
                     item.rollout is not None
                     and (
@@ -3281,6 +3294,7 @@ def _apply_codex_session_deltas(
                     previous,
                     previous_revision,
                     reused_origin=item.reused_origin,
+                    local_increment=item.local_increment,
                 )
                 bounds[item.attempt_id] = bound
                 revisions[item.attempt_id] = revision
@@ -3342,6 +3356,7 @@ def _apply_codex_session_deltas(
             previous,
             previous_revision,
             reused_origin=item.reused_origin,
+            local_increment=item.local_increment,
         )
         bounds[item.attempt_id] = bound
         revisions[item.attempt_id] = revision

@@ -77,6 +77,9 @@ class RolloutInterval(_Payload):
     first_local: ProviderNativeUsage | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    local_increment: ProviderNativeUsage | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     base: ProviderNativeUsage
     end: ProviderNativeUsage
     complete: bool
@@ -91,7 +94,10 @@ class RolloutInterval(_Payload):
 
     @model_validator(mode="after")
     def check(self) -> RolloutInterval:
-        difference(self.end, self.base)
+        amount = difference(self.end, self.base)
+        if self.local_increment is not None:
+            difference(self.end, self.local_increment)
+            merge_snapshot(amount, self.local_increment)
         if self.closed_after_gap and self.complete:
             raise ValueError("inconsistent interval coverage")
         if self.first_local is not None:
@@ -325,6 +331,7 @@ def attribute(
     previous_revision: CodexRevision | None = None,
     *,
     reused_origin: bool = False,
+    local_increment: ProviderNativeUsage | None = None,
 ) -> CodexRevision:
     complete = current.rollout.complete if current.rollout else current.closed
 
@@ -454,6 +461,18 @@ def attribute(
                 if current.first_snapshot is not None:
                     difference(current.first_snapshot, base)
                 value = difference(value, base)
+                # Apply direct evidence only to the interval it describes.
+                direct = current.rollout.local_increment
+                if (
+                    direct is not None
+                    and direct.input_tokens == value.input_tokens
+                    and direct.output_tokens == value.output_tokens
+                ):
+                    value = merge_snapshot(value, direct)
+                # Recovery may independently prove the exact local delta.
+                # Enrich only that contribution, never the session counters.
+                if local_increment is not None:
+                    value = merge_snapshot(value, local_increment)
             except ValueError:
                 return revision("codex_counter_discontinuity")
         elif current.bootstrap:

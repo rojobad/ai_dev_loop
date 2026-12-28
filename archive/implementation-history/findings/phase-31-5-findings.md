@@ -638,3 +638,855 @@ admitida y las fronteras de tarea. Reescribir un prefijo
 seleccionado después de la captura sigue en conflicto; el
 duplicado de F-04 se emite durante el intento para conservar esa
 evidencia.
+
+## Corrección acotada sobre b764746 · 28/12/2026
+
+Se ejecutó el anexo de `prompt_phase-31-5-astra-plan.txt` sin editarlo.
+SHA-256 de `tests/integration/build/phase31-5/test_audit_probe.py`
+`7da40259a5f4ae610473b59ae396b4a444aa29c88d97308d5d2bd5a663cd5191`.
+En el checkpoint fallaron 8 casos y pasaron 5 controles. Tras la
+corrección pasaron los 13 sin omisiones. Los importes son de SQLite
+temporal con datos sintéticos. Un aporte desconocido sigue sin cifra.
+
+| ID | Caso del anexo | En b764746 | Resultado corregido |
+| --- | --- | --- | --- |
+| F-03 | `f03-hist` | 230 | 200, tramo en disputa desconocido y sucesor 30 |
+| F-03 | `f03-selected` | 230 | 200, tramo en disputa desconocido y sucesor 30 |
+| F-03 | `f03-session-hist` | Control | 200, tramo en disputa desconocido y sucesor 30 |
+| F-04 | `f04-single` | Control | 100 + 40 + 70 = 210 |
+| F-04 | `f04-duplicate-init` | Inicial 10 | 100 + 40 + 70 = 210 |
+| F-04 | `f04-duplicate-failed` | Fallo 10 | 100 + 40 + 70 = 210 |
+| F-07 | `f07-low-high-hist` | Acreditaba 50 | Desconocido, sucesor 30 y linaje 130 |
+| F-07 | `f07-high-low-hist` | Acreditaba 10 | Desconocido, sucesor 30 y linaje 130 |
+| F-07 | `f07-cache-rich-hist` | Perdía la caché | 10 parciales con 3 de caché y linaje 140 |
+| F-07 | `f07-cache-poor-hist` | Control | 10 parciales con 3 de caché y linaje 140 |
+| F-28 | `f28-absent-hist` | Control | 100 + 20 parciales + 60 = 180 |
+| F-28 | `f28-stdout-hist` | 170 | 100 + 20 parciales + 60 = 180 |
+| F-28 | `f28-stdout-selected` | Control | 100 + 20 parciales + 60 = 180 |
+
+### Evidencia por ruta
+
+Las rutas de producción parten de `src/ai_dev_loop/scheduler/application/`.
+Las regresiones de integración están en
+`tests/integration/test_phase31_5_codex_recovery.py` y usan las
+fixtures del proyecto sin depender de `AUDIT_ROOT`.
+
+- **F-03 (R-03).** En `codex_rollout_recovery.py`, `_apply_match`
+  comprueba el primer contador contra la base reconstruida antes de
+  usarlo para iniciar una resta. Pasar de 170 a 150 impide acreditar
+  150→180 y conserva el cierre a 180. Si la primera medición es válida
+  y solo falla su último incremento, sigue disponible el tramo posterior
+  independiente. `test_f03_local_rollback_cannot_overlap_predecessor`
+  cruza sesión y turno con histórico y selección vigente. Los controles
+  de 170 con último 50 o 30 comprueban los aportes de 10 o 40.
+- **F-04 (R-01/R-03).** En `codex_rollout.py`, `_interval` conserva
+  el inicio verificado al repetir un extremo. Solo una base derivada
+  tras un hueco global depende del último incremento.
+  `test_f04_repeated_last_preserves_task_base` contrasta la ingesta
+  en SQLite con la vista ordinaria y el recálculo opcional.
+- **F-07 (R-03/R-05).** En `codex_rollout.py`, `_LocalCounter`
+  concilia el último incremento de cada extremo en captura y en
+  `_parse_recovered_tasks`. Un duplicado posterior no resuelve un
+  conflicto. `test_f07_last_usage_is_order_independent` comprueba
+  ambos órdenes en la propuesta y en SQLite. Las unitarias de
+  `tests/unit/scheduler/test_phase31_5_codex_recovery.py` comprueban
+  también un tercer aviso, el tramo posterior, la validación contra
+  el mismo intervalo y la captura tras un hueco global.
+- **F-28 (R-03/R-05).** `usage_recalculate.py` transmite el estado
+  de fallo del intento a `_apply_match`. Tras una tarea ajena, un
+  acumulado coincidente del fallo confirma el extremo y se conserva
+  la base derivada del primer incremento local. Se mantiene la regla
+  del sucesor ya probado. `test_f28_foreign_model_keeps_both_local_increments`
+  comprueba la cobertura parcial y el sucesor con y sin stdout.
+
+### Validación de la corrección
+
+Se usó la preparación aislada del anexo en cada ejecución con
+`.venv`, HOME, CODEX_HOME, XDG, repositorios, artefactos y bases
+temporales, y proveedores simulados. Para integración se recogieron
+los IDs con `-m pytest -q -p no:cacheprovider --collect-only` y
+los filtros indicados. Se distribuyeron por índice en grupos
+disjuntos con raíces privadas independientes y caché Python temporal.
+Los comandos equivalentes en un solo grupo son los siguientes.
+
+```bash
+probe=tests/integration/build/phase31-5/test_audit_probe.py
+sha256sum "$probe"
+check=(.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short --basetemp="$AUDIT_ROOT/pytest")
+"${check[@]}" "$probe"    # b764746
+"${check[@]}" "$probe" -s
+"${check[@]}" tests/unit/scheduler/test_phase31_5_codex_recovery.py tests/unit/scheduler/test_phase31_2_evidence.py
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'local_rollback or repeated_last_preserves or last_usage_is_order_independent or f28_foreign_model'
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'f03 or f04 or f07 or f28 or f22 or f10_recovered_zero or f19 or f27 or reviewer_quota or r03_recovers or f24 or f21_counterless'
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'f07_last_usage_is_order_independent'
+"${check[@]}" tests/integration/test_phase31_2_failures.py -k 'failure_and_successor or reviewer_quota or stdout_gap or endpoints or fallback_successor or reasoning_delta or retry_gap or bootstrap_zero_quota or disagreement'
+"${check[@]}" tests/integration/test_phase31_2_failures.py -k '(endpoints and dup_) or (retry_gap and repeat)'
+.venv/bin/ruff check .
+.venv/bin/ruff format --check .
+.venv/bin/mypy src
+```
+
+- El arnés pasó 13/13 en las dos ejecuciones posteriores al parche,
+  incluida la última tras reforzar la validación del incremento repetido.
+  Se verificó de nuevo el SHA-256.
+- Pasaron 153 unitarias. En integración de 31.5 pasaron las 17
+  variantes iniciales de los cuatro casos y después 208 de 216 en la
+  selección amplia. Las 8 omisiones preexistentes son combinaciones
+  de `conflict_third` con razonamiento o cero en
+  `test_f07_repeated_quota_keeps_merged_optional_categories`, que
+  comprueba ese conflicto con caché. Al extender F-07 a la selección
+  vigente pasaron sus 8 variantes, 4 de ellas adicionales.
+- En integración de 31.2 pasaron 102 pruebas. Se repitieron las 10
+  afectadas por la validación de duplicados y pasaron todas.
+- Ruff sin incidencias, 468 archivos con formato correcto y mypy sin
+  errores en 241 archivos. La suite global queda para integración.
+
+No quedan OpenQuestions para estos cuatro defectos. Una lectura que
+retrocede o un incremento contradictorio sin prueba independiente
+mantienen una parte del consumo desconocida. Se conservaron los
+límites del lector y la evidencia original. No se usaron datos ni
+proveedores reales y no se realizaron operaciones de producción.
+
+## Segunda corrección acotada · F-03, F-04 y F-07
+
+Se reprodujeron los tres hallazgos sobre la primera corrección de
+`b764746`. Antes de modificar producción, fallaron 21 de 26 variantes
+nuevas y pasaron 5 controles. Todas usan `_run_local_steps` en
+`tests/integration/test_phase31_5_codex_recovery.py`, con lanzamiento,
+sucesores, vista previa y lectura de SQLite sintética. Las rutas de
+producción siguientes parten de `src/ai_dev_loop/scheduler/`.
+
+### F-03 · Retroceso y atribución final
+
+`application/codex_rollout_recovery.py::_apply_match` ya detectaba el
+retroceso, pero `_preserve_closed_endpoint` conservaba la base antigua
+100 y varias mediciones como intervalo. En
+`application/usage_recalculate.py::_apply_codex_session_deltas`, el
+stdout coincidente y esas mediciones permitían borrar el diagnóstico
+antes de atribuir sin predecesor. Así se acreditaba 180 − 100 = 80
+sobre una base reconstruida de 170.
+
+Se conserva el cierre compatible por separado y la discontinuidad
+sigue vigente durante la atribución final. Un cierre inferior a lo ya
+acreditado no sirve para restar en el sucesor. Para recuperar un tramo
+posterior, `application/codex_rollout.py` conserva durante la lectura
+los puntos numéricos distintos de la tarea, dentro del límite de
+registros existente. El recálculo usa solo el tramo consecutivo que
+queda por encima o al nivel de la base acreditada.
+
+`test_f03_rollback_boundaries` comprueba estos resultados en histórico
+sintético y selección vigente.
+
+| Mediciones | stdout del fallo | Fallo | Sucesor | Linaje |
+| --- | --- | --- | --- | --- |
+| 150, 180 | 180 | Desconocido | 30 | 200 |
+| 150, 160 | Ausente | Desconocido | Desconocido | 170 |
+| 150, 180, 190 | Ausente o 190 | 10 parciales | 20 | 200 |
+
+En el segundo caso, 160→210 solapa lo acreditado y no hay dos puntos
+independientes para determinar un aporte. La última variante incluye
+también stdout por turno con sucesor 20. Los controles originales de
+retroceso y último uso incompatible se mantienen.
+
+### F-04 · Cero explícito y aviso de cuota
+
+`application/codex_rollout.py::_LocalCounter.repeat` aplicaba la
+validación de un incremento positivo al tramo cero si el aviso de
+cuota llegaba después de la medición. Ahora reconoce primero el
+incremento arrastrado de la tarea previa. Tanto `_interval` como
+`_parse_recovered_tasks` conservan el cero explícito y siguen validando
+los incrementos contra tramos positivos.
+`test_f04_zero_with_carried_quota` exige 100 + 0 + 110 = 210 con
+ambos órdenes en captura, las dos vistas previas y SQLite.
+
+### F-07 · Extremos equivalentes y categorías del incremento
+
+`application/codex_rollout.py::_parse_recovered_tasks` comparaba
+también el campo opcional `total_tokens`. Su ausencia separaba dos
+avisos del mismo extremo y permitía acreditar 10 o 50 según el orden.
+Tras validar el total declarado, basta comparar entrada y salida.
+Además, la resta de dos acumulados sin caché perdía la categoría
+demostrada directamente por el último incremento.
+`application/codex_rollout_recovery.py` conserva el incremento único.
+Para sesión, `application/usage_recalculate.py` lo transmite a
+`domain/codex_usage.py::attribute` cuando corresponde a la base local
+empleada. Se concilia con la diferencia del intervalo sin completar
+categorías desconocidas del acumulado.
+
+`test_f07_sparse_notices` cruza los dos órdenes, sesión y turno,
+histórico y selección vigente. Ante contradicción, el aporte queda
+desconocido y el linaje en 130. Con categorías compatibles se acreditan
+10 parciales con 3 de caché y linaje 140. El sucesor conserva 30.
+
+### Comandos de la segunda corrección
+
+Cada ejecución parte del entorno privado del anexo y de la variable
+`check` de la sección anterior. Para las integraciones parametrizadas
+se usó `.venv/bin/python -m pytest -q -p no:cacheprovider --collect-only`
+con la misma ruta y filtro. Se ejecutó `"${check[@]}" "${ids[@]}"`
+con los IDs de cada grupo por índice módulo 8 (reproducción y primera
+repetición), 7 (31.2) o 10 (31.5). Cada grupo tuvo directorios privados
+distintos y caché de bytecode temporal. Los selectores equivalentes son
+los siguientes.
+
+```bash
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'rollback_boundaries or zero_with_carried or sparse_notices'
+sha256sum tests/integration/build/phase31-5/test_audit_probe.py
+"${check[@]}" tests/integration/build/phase31-5/test_audit_probe.py -s
+"${check[@]}" tests/unit/scheduler/test_phase31_5_codex_recovery.py tests/unit/scheduler/test_phase31_2_evidence.py tests/unit/scheduler/test_phase31_1_deltas.py
+"${check[@]}" tests/integration/test_phase31_2_failures.py -k 'failure_and_successor or reviewer_quota or stdout_gap or endpoints or fallback_successor or reasoning_delta or retry_gap or bootstrap_zero_quota or disagreement'
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'f03 or f04 or f07 or f28 or f22 or f10_recovered_zero or f19 or f27 or reviewer_quota or r03_recovers or f24 or f21_counterless or f23'
+.venv/bin/ruff check .
+.venv/bin/ruff format --check .
+.venv/bin/mypy src
+git diff --cached --check
+git diff --check
+git diff HEAD --check
+```
+
+### Resultado y límites de la segunda corrección
+
+- F-03, F-04 y F-07 corregidos. La primera repetición pasó 26/26.
+  La selección final incluyó además las dos variantes del tramo
+  independiente por turno. Pasaron las 28 regresiones nuevas.
+- El arnés original pasó 13/13 en aislamiento y el SHA-256 siguió
+  siendo el registrado arriba. Se confirmaron los 3 casos F-03, 3
+  F-04, 4 F-07 y 3 F-28 con los importes de la tabla original. F-28
+  conserva los 20 parciales, los 60 del sucesor y el linaje de 180.
+- Pasaron 174 unitarias y 102 integraciones de 31.2. En 31.5
+  pasaron 243 de 251 seleccionadas, incluidas las 28 nuevas.
+  Se mantienen las 8 omisiones preexistentes de `conflict_third`
+  en `test_f07_repeated_quota_keeps_merged_optional_categories`.
+- Ruff sin incidencias, 468 archivos con formato correcto y mypy
+  sin errores en 241 archivos. Las tres comprobaciones del diff
+  pasaron. El índice queda a cargo del orquestador.
+- La suite completa queda para integración. El consumo sin límites
+  independientes sigue desconocido. Se usaron exclusivamente fuentes
+  sintéticas, sin operaciones sobre el histórico real. No surgieron
+  OpenQuestions.
+
+## Tercera corrección acotada · F-03, F-04 y F-07
+
+Se reprodujeron los tres hallazgos sobre el índice de la segunda
+corrección. Antes de cambiar producción fallaron 11 de las 18
+variantes de reproducción y pasaron 7 controles. Se incorporaron
+esas variantes y cuatro controles adicionales en
+`tests/integration/test_phase31_5_codex_recovery.py`. Las rutas de
+producción parten de `src/ai_dev_loop/scheduler/application/`.
+
+### F-03 · Retroceso antes de un avance global
+
+`codex_rollout_recovery.py::_apply_match` dependía de que
+`_stdout_baseline_ready` permitiese la resta completa para recordar
+el importe del predecesor. El avance global a 190 posterior al cierre
+impedía reconstruir 170. En ambos casos por turno se acreditaban
+40 adicionales y el linaje llegaba a 230.
+
+Ahora se reconstruye el acumulado del predecesor autenticado para
+detectar solapamientos aunque un hueco impida usarlo para la resta
+completa. La validación comprende el primer punto, el cierre y los
+incrementos locales. `test_f03_rollback_before_global_advance` cruza
+sesión y turno con histórico sintético y selección vigente. El
+intervalo 150→180 queda sin atribuir. Se conservan 100 y 70 previos
+y los 20 independientes del sucesor. El linaje es 190.
+
+### F-04 · Categorías del aviso de cuota
+
+En `codex_rollout.py::_interval`, el primer aviso de cuota a 100 se
+descartaba antes de conciliar su caché 5 con el extremo previo. La
+captura perdía ese dato cuando el aviso precedía al cero explícito.
+Ahora se fusionan los contadores compatibles del extremo repetido
+antes de ignorar el incremento arrastrado. El aviso no añade una
+medición. `test_f04_carried_quota_enriches_zero_endpoint` verifica
+en ambos órdenes la captura en SQLite, las vistas previas ordinaria
+y opcional y la lectura tras aplicar la propuesta sintética. El fallo
+aporta cero y el sucesor 110 con 10 de caché. El linaje es 210.
+
+### F-07 · Categorías del incremento con base conocida
+
+En `codex_rollout_recovery.py`, la igualdad de modelos completos
+descartaba el incremento directo cuando la base de sesión tenía una
+categoría adicional. En turno, `_turn_rollout_amount` devolvía la
+resta sin conciliarla con el incremento coincidente.
+`_matching_increment` comprueba los contadores validados de entrada
+y salida. En turno se fusionan las categorías compatibles. En sesión
+se entrega el incremento coincidente a la atribución existente. La
+categoría se conserva en el aporte y el acumulado sin caché permanece
+sin esa cifra.
+
+`test_f07_known_base_direct_cache` verifica los dos órdenes en turno,
+sesión con caché inicial y sesión sin ella, con histórico y selección
+vigente. El fallo aporta 10 con 3 de caché, el sucesor 100 y el linaje
+210. `test_f07_known_base_rejects_unproven_cache` comprueba en ambos
+alcances que un incremento de 10 no completa la caché de un aporte
+de 40 y que dos cachés contradictorias dejan el aporte desconocido.
+
+### Comandos de la tercera corrección
+
+Se reutilizó el aislamiento del anexo, con directorios privados
+nuevos para cada ejecución y proveedores simulados. El arnés usó el
+archivo original. En integración se recogieron los IDs de cada filtro
+con `.venv/bin/python -m pytest -q -p no:cacheprovider --collect-only`
+y se ejecutaron con `"${check[@]}" "${ids[@]}"` en grupos disjuntos
+por índice, con caché de bytecode temporal y HOME, CODEX_HOME, XDG y
+basetemp independientes. Los cuatro filtros usaron respectivamente
+7, 4, 7 y 10 grupos. Estos son los selectores equivalentes.
+
+```bash
+check=(.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short --basetemp="$AUDIT_ROOT/pytest")
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'rollback_before_global or carried_quota_enriches or known_base_direct_cache'
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'known_base_rejects_unproven_cache'
+sha256sum tests/integration/build/phase31-5/test_audit_probe.py
+"${check[@]}" tests/integration/build/phase31-5/test_audit_probe.py -s
+"${check[@]}" tests/unit/scheduler/test_phase31_5_codex_recovery.py tests/unit/scheduler/test_phase31_2_evidence.py tests/unit/scheduler/test_phase31_1_deltas.py
+"${check[@]}" tests/integration/test_phase31_2_failures.py -k 'failure_and_successor or reviewer_quota or stdout_gap or endpoints or fallback_successor or reasoning_delta or retry_gap or bootstrap_zero_quota or disagreement'
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'f03 or f04 or f07 or f28 or f22 or f10_recovered_zero or f19 or f27 or reviewer_quota or r03_recovers or f24 or f21_counterless or f23'
+.venv/bin/ruff check .
+.venv/bin/ruff format --check .
+.venv/bin/mypy src
+git diff --cached --check
+git diff --check
+git diff HEAD --check
+```
+
+### Resultados y límites de la tercera corrección
+
+- F-03, F-04 y F-07 corregidos. Pasaron las 18 reproducciones y
+  los 4 controles adicionales. Los 22 casos están incluidos en las
+  265 pruebas aprobadas de 31.5. De las 273 seleccionadas, las 8
+  omisiones preexistentes corresponden a `conflict_third` para
+  razonamiento y cero en `test_f07_repeated_quota_keeps_merged_optional_categories`.
+- El arnés sin cambios pasó 13/13, sin omisiones. SHA-256 verificado
+  antes y después. Los tres controles originales de F-03 conservaron
+  200, los tres de F-04 conservaron 210 y los cuatro de F-07 dieron
+  130 ante contradicción o 140 con caché 3. Los tres de F-28
+  conservaron 20 parciales, sucesor 60 y linaje 180.
+- Pasaron 174 unitarias, incluidos los deltas de dominio, y 102
+  integraciones de 31.2. Ruff sin incidencias, formato correcto en
+  468 archivos, mypy sin errores en 241 archivos. Pasaron las tres
+  comprobaciones del diff. Se dejó el índice al orquestador.
+- La suite global queda para integración. La validación usó datos
+  sintéticos y SQLite temporal. El consumo sin límites demostrables
+  sigue desconocido. No se ensayó el histórico real ni se realizaron
+  operaciones de producción. Sin OpenQuestions.
+
+## Cuarta corrección acotada · F-07 por turno
+
+Antes del cambio fallaron las 12 combinaciones de
+`test_f07_turn_duplicate_cache_on_demonstrated_amount`. Las cuatro
+con stdout completo impedían publicar. Las ocho parciales mostraban
+10 tokens con caché desconocida. Pasaron los dos controles de
+`test_f07_turn_stdout_smaller_than_session_jump` antes y después.
+
+En `src/ai_dev_loop/scheduler/application/codex_rollout_recovery.py`
+la corrección anterior fusionaba el último incremento con la resta
+completa cuando ambos cubrían el mismo tramo. Para un turno menor que
+el salto de sesión, `_turn_rollout_amount` todavía exigía igualdad de
+todos los campos con stdout. La caché 3 hacía fallar esa comparación
+y se intentaba conciliar 40 con 10. Tras un hueco se devolvía la
+resta de `_demonstrated_local_increment` sin enriquecerla. Tras un
+retroceso, `_apply_match` devolvía directamente la resta del sufijo.
+
+Ahora `_turn_rollout_amount` determina primero el aporte demostrado,
+incluido el sufijo que `_apply_match` delimitó para evitar solapamiento.
+`_matching_increment` exige las mismas entradas y salidas y
+`merge_snapshot` valida las categorías opcionales. Así se conserva
+la evidencia directa sin imputar su caché a un tramo mayor ni
+completar acumulados desconocidos. La rama de sesión sigue intacta.
+
+Las 12 combinaciones pasan con histórico sintético y selección vigente,
+en ambos órdenes del par de avisos. Las pruebas de integración verifican
+por separado la vista previa y la lectura de SQLite temporal.
+
+| Evidencia por turno | Aporte del fallo | Caché | Sucesor | Linaje |
+| --- | ---: | ---: | ---: | ---: |
+| Stdout 10 y salto de 100 a 140 | 10 completo | 3 | 70 | 180 |
+| Predecesor sin contadores y tramo 170→180 | 10 parcial | 3 | 30 | 140 |
+| Retroceso a 150, límite 170 y sufijo 170→180 | 10 parcial | 3 | 30 | 210 |
+
+El aviso único sin caché mantiene 180. Si stdout demuestra caché 4
+y el incremento indica 3, se conserva `codex_rollout_conflict` y la
+propuesta queda inhabilitada.
+
+### Validación de la cuarta corrección
+
+Se usó el entorno privado del plan en cada ejecución, con proveedores
+simulados y cachés de Ruff y mypy en `$AUDIT_ROOT`. El arnés original
+se ejecutó en un proceso con `PYTHONDONTWRITEBYTECODE=1`. Para las
+integraciones permanentes se recogieron los identificadores con
+`.venv/bin/python -m pytest -q -p no:cacheprovider --collect-only`
+y cada proceso recibió `ids[i::n]` con su propio HOME, CODEX_HOME,
+XDG y basetemp y bytecode en `$AUDIT_ROOT/pycache`. Se usaron 6 y 2
+grupos antes del cambio, 7 para repetir los dos filtros juntos y
+10, 4 y 1 para las tres selecciones restantes, respectivamente.
+Los comandos con los selectores completos son los siguientes.
+
+```bash
+check=(.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short --basetemp="$AUDIT_ROOT/pytest")
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'f07_turn_duplicate_cache'
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'f07_turn_stdout_smaller'
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'f07_turn_duplicate_cache or f07_turn_stdout_smaller'
+sha256sum tests/integration/build/phase31-5/test_audit_probe.py
+"${check[@]}" tests/integration/build/phase31-5/test_audit_probe.py -s
+sha256sum tests/integration/build/phase31-5/test_audit_probe.py
+"${check[@]}" tests/unit/scheduler/test_phase31_5_codex_recovery.py tests/unit/scheduler/test_phase31_2_evidence.py tests/unit/scheduler/test_phase31_1_deltas.py
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'f03 or f04 or f07 or f28 or f22 or f10_recovered_zero or f19 or f27 or reviewer_quota or r03_recovers or f24 or f21_counterless or f23'
+"${check[@]}" tests/integration/test_phase31_2_failures.py -k 'failure_and_successor or reviewer_quota or stdout_gap or endpoints or fallback_successor or reasoning_delta or retry_gap or bootstrap_zero_quota or disagreement'
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'f02_out_of_window_task or f06_selected_conflict'
+.venv/bin/ruff format --check .
+.venv/bin/ruff check .
+.venv/bin/mypy src
+git diff --cached --check
+git diff --check
+git diff HEAD --check
+```
+
+### Resultados y límites de la cuarta corrección
+
+- F-07 corregido. Pasaron las 14 regresiones nuevas. El arnés
+  original sin editar pasó 13/13 en 280,48 s sin omisiones. Antes
+  y después coincidió el SHA-256 del anexo
+  `7da40259a5f4ae610473b59ae396b4a444aa29c88d97308d5d2bd5a663cd5191`.
+  Se reprodujo la columna «Resultado corregido» de la tabla por caso
+  de la primera corrección sobre b764746.
+- F-03 pasó 3/3 con linaje 200 y sucesor 30. F-04 pasó 3/3 con
+  100 + 40 + 70 = 210. F-07 pasó 4/4 con sucesor 30 y linaje 130
+  por contradicción o 140 con caché 3. F-28 pasó 3/3 con 20
+  parciales, sucesor 60 y linaje 180.
+- Pasaron 174 unitarias y los cinco controles adicionales de ventana
+  temporal y conflicto de selección. Ruff y formato correctos en
+  468 archivos. Tras explicitar que el aporte puede estar ausente,
+  mypy pasó en 241 archivos.
+- En la selección principal de 31.5 pasaron 279 de 287, incluidas
+  las 14 nuevas. Las ocho omisiones preexistentes son variantes de
+  `conflict_third` que la prueba limita a caché. Con los cinco
+  controles adicionales pasaron 284 integraciones de 31.5. En 31.2
+  pasaron las 102 seleccionadas. Las tres comprobaciones del diff
+  pasaron. El orquestador conserva el control del índice.
+- Sin OpenQuestions. El consumo sin evidencia suficiente permanece
+  desconocido. La suite global queda para integración. Las pruebas
+  se limitaron a datos sintéticos y SQLite temporal, sin leer ni
+  publicar histórico real.
+
+## Quinta corrección acotada · F-07 por turno
+
+La cuarta corrección permitía sustituir el salto de sesión por stdout
+cuando el último incremento coincidía en entradas y salidas. Omitía
+comprobar los consumos anteriores del mismo turno. Con 110 y 140, la
+diferencia de 30 ya excede los 10 declarados. Con 130 y 140, la
+diferencia de 10 se suma al primer incremento demostrado de 30.
+
+Antes del cambio, las ocho combinaciones con stdout 10 y duplicados
+en 140 mostraron 10 conocidos con caché 3 y permitieron aplicar un
+linaje de 180 en SQLite temporal. Pasaron los ocho controles con
+stdout 40 y los ocho sin último incremento en 140.
+
+En `src/ai_dev_loop/scheduler/application/codex_rollout_recovery.py`,
+`_turn_rollout_amount` ahora concilia stdout con el tramo que acredita
+`_demonstrated_local_increment` antes de aceptar el importe menor.
+`reconcile_complete_turn_amount` rechaza una prueba local que excede
+el turno. Tanto `_apply_match` como `_reconcile_proven` convierten esa
+incompatibilidad en `codex_rollout_conflict`. La caché del incremento
+final sigue limitada al aporte que coincide en entradas y salidas.
+
+En `tests/integration/test_phase31_5_codex_recovery.py`,
+`test_f07_turn_last_cannot_hide_local_span` comprueba los dos puntos
+iniciales, ambos órdenes del par final y el control sin último
+incremento, con histórico sintético y selección vigente. Pasaron las
+24 combinaciones. Las 12 con stdout 10 impiden publicar. Las 12 con
+stdout 40 conservan 40 sin caché atribuida, sucesor 70 y linaje 210
+en SQLite temporal. La vista previa verifica por separado el aporte,
+su categoría y el sucesor. Pasaron también los 14 casos de la cuarta
+corrección, incluido el punto único con 10, caché 3 y linaje 180.
+
+### Validación de la quinta corrección
+
+Se usó el entorno privado del plan con proveedores simulados y las
+cachés de Ruff y mypy en `$AUDIT_ROOT`. El arnés se ejecutó sin
+cambios, en un proceso. Para las integraciones permanentes se usó
+el reparto por identificador de la cuarta corrección. Antes del
+cambio se ejecutaron las 16 combinaciones con duplicados en ocho
+grupos con `-s` para comprobar el linaje sintético y luego los ocho
+controles sin último incremento en otros ocho grupos. Tras el cambio
+se usaron 9, 9, 4 y 2 grupos en el orden de los filtros siguientes.
+
+```bash
+check=(.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short --basetemp="$AUDIT_ROOT/pytest")
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'f07_turn_last_cannot_hide_local_span or f07_turn_duplicate_cache or f07_turn_stdout_smaller'
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k '(f19 or f03 or f04 or f07 or f28 or f02_out_of_window_task or f06_selected_conflict) and not (f07_turn_last_cannot_hide_local_span or f07_turn_duplicate_cache or f07_turn_stdout_smaller)'
+"${check[@]}" tests/integration/test_phase31_2_failures.py -k 'failure_and_successor or stdout_gap or endpoints or fallback_successor or retry_gap or disagreement'
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'f27 or f22'
+sha256sum tests/integration/build/phase31-5/test_audit_probe.py
+"${check[@]}" tests/integration/build/phase31-5/test_audit_probe.py -s
+sha256sum tests/integration/build/phase31-5/test_audit_probe.py
+"${check[@]}" tests/unit/scheduler/test_phase31_5_codex_recovery.py tests/unit/scheduler/test_phase31_2_evidence.py tests/unit/scheduler/test_phase31_1_deltas.py
+.venv/bin/ruff format --check .
+.venv/bin/ruff check .
+.venv/bin/mypy src
+git diff --cached --check
+git diff --check
+git diff HEAD --check
+```
+
+### Resultados y límites de la quinta corrección
+
+- F-07 corregido. El arnés original pasó 13/13 en 249,97 s sin
+  omisiones. El SHA-256 antes y después fue
+  `7da40259a5f4ae610473b59ae396b4a444aa29c88d97308d5d2bd5a663cd5191`.
+  Se confirmaron los 13 importes de la tabla por caso sobre b764746.
+- F-03 pasó 3/3 con el tramo disputado excluido, sucesor 30 y
+  linaje 200. F-04 pasó 3/3 con 100 + 40 + 70 = 210. F-07 pasó
+  4/4 con sucesor 30 y linaje 130 ante contradicción o 140 con
+  caché 3. F-28 pasó 3/3 con 20 parciales, sucesor 60 y linaje 180.
+- Pasaron 174 unitarias, Ruff y formato en 468 archivos y mypy
+  en 241 archivos.
+- En 31.5 pasaron 293 integraciones de 301 seleccionadas. Fueron
+  38 de las dos últimas correcciones, 227 de las otras 235 de la
+  selección principal y 28 de F-22 y F-27. Pasaron los 27 casos de
+  F-19, incluidas las pruebas parciales y las mediciones múltiples.
+  Las ocho omisiones preexistentes corresponden a `conflict_third`
+  en categorías distintas de caché. En 31.2 pasaron 83/83.
+- Pasaron las tres verificaciones del diff. El índice queda a cargo
+  del orquestador. Sin OpenQuestions. El ensayo se limitó a datos
+  sintéticos y SQLite temporal. El salto de sesión que carece de
+  evidencia local suficiente sigue sin atribuirse al turno. La
+  suite global queda para integración.
+
+## Sexta corrección acotada · F-07 y enriquecimiento del acumulado
+
+Se reprodujo la diferencia en captura y en `freeze_authenticated_rollout`.
+La base era 100 con caché 20. En 180, A indicaba incremento 10 con
+caché 3, B indicaba 50 y C indicaba 50 y añadía la caché acumulada.
+Con caché 22, A-B-C y B-A-C aceptaban el intervalo aunque la caché
+solo había avanzado 2. Los otros cuatro órdenes detectaban el hueco.
+Con caché 23 pasaban los seis controles. En el scheduler, A-B-C con
+22 daba 210 en vivo y en la vista ordinaria y 130 con recuperación.
+C-B-A daba 100 en las tres rutas. Con predecesor sin contadores se
+reprodujo 130 frente a 100 tanto en histórico como en selección vigente.
+
+La corrección anterior del parser borraba `last` al encontrar el primer
+conflicto y luego solo validaba cada incremento nuevo. Cuando llegaba
+una categoría acumulada ya no se podía contrastar con los anteriores.
+En `src/ai_dev_loop/scheduler/application/codex_rollout.py`,
+`_LocalCounter.repeat` conserva ahora hasta siete límites por punto de
+medición. Para cada categoría conocida y su complemento guarda el
+máximo exigido por un incremento, incluido el mínimo de entradas sin
+lectura ni escritura de caché cuando constan ambas. Cada límite se
+comprueba solo cuando el tramo permite calcularlo. Se mantienen las
+restas validadas y el conflicto permanece activo. Los límites nunca
+se usan como un incremento atribuible. La captura en `_interval` y
+la recuperación en `_parse_recovered_tasks` comparten esta validación.
+
+### Regresiones permanentes
+
+En `tests/unit/scheduler/test_phase31_5_codex_recovery.py`,
+`test_f07_enriched_endpoint_rechecks_conflicting_increments` verifica
+los seis órdenes para cada valor de caché. Con 22, las dos rutas
+devuelven `codex_rollout_attribution_gap`. Con 23 se conserva un punto
+válido y queda excluido el incremento contradictorio.
+`test_f07_late_categories_after_conflict` comprueba diez combinaciones
+de lectura, escritura, razonamiento y cantidades restantes cuando el
+aviso detallado llega después del conflicto.
+
+La regresión homónima de `tests/integration/test_phase31_5_codex_recovery.py`
+pasó las 12 combinaciones de A-B-C y C-B-A. Las vistas previas
+permitieron aplicar las propuestas sintéticas con estos resultados.
+Un importe desconocido queda excluido de la suma.
+
+| Caché en 180 | Ruta | Corrección | Sucesor | Linaje |
+| --- | --- | ---: | ---: | ---: |
+| 22 | Captura, vista ordinaria y recuperación con o sin predecesor sin contadores | Desconocida | Desconocido | 100 |
+| 23 | SQLite en vivo y vista ordinaria con base acreditada | 80 | 30 | 210 |
+| 23 | Recuperación opcional con base acreditada | Desconocida | 30 | 130 |
+| 23 | Recuperación con predecesor sin contadores, histórico y selección vigente | Desconocida | 30 | 130 |
+
+La captura con base acreditada y caché compatible demuestra el tramo
+completo por resta. El recálculo opcional conserva la exclusión del
+incremento en disputa y usa el cierre válido para el sucesor.
+
+### Validación de la sexta corrección
+
+Se usó el entorno aislado del plan con proveedores simulados, SQLite
+temporal y cachés de Ruff y mypy en `$AUDIT_ROOT`. El arnés original
+se ejecutó en un único proceso. Para las integraciones permanentes se
+usó el reparto de identificadores de la cuarta corrección, con 6, 10
+y 4 grupos respectivamente. Antes del cambio se ejecutaron los dos
+primeros filtros, con `-s` en integración para registrar los importes.
+Fallaron 2/12 unitarias y 3/12 integraciones. Tras el cambio pasaron
+ambos filtros. Los comandos con los selectores completos fueron los
+siguientes.
+
+```bash
+check=(.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short --basetemp="$AUDIT_ROOT/pytest")
+"${check[@]}" tests/unit/scheduler/test_phase31_5_codex_recovery.py -k 'f07_enriched_endpoint'
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k 'f07_enriched_endpoint'
+sha256sum tests/integration/build/phase31-5/test_audit_probe.py
+"${check[@]}" tests/integration/build/phase31-5/test_audit_probe.py -s
+sha256sum tests/integration/build/phase31-5/test_audit_probe.py
+"${check[@]}" tests/integration/test_phase31_5_codex_recovery.py -k '(f03 or f04 or f07 or f28 or f19 or f22 or f27 or f10_recovered_zero or reviewer_quota or f21_counterless) and not f07_enriched_endpoint'
+"${check[@]}" tests/integration/test_phase31_2_failures.py -k 'failure_and_successor or reviewer_quota or stdout_gap or endpoints or fallback_successor or reasoning_delta or retry_gap or bootstrap_zero_quota or disagreement'
+"${check[@]}" tests/unit/scheduler/test_phase31_5_codex_recovery.py tests/unit/scheduler/test_phase31_2_evidence.py tests/unit/scheduler/test_phase31_1_deltas.py
+.venv/bin/ruff format --check .
+.venv/bin/ruff check .
+.venv/bin/mypy src
+git diff --cached --check
+git diff --check
+git diff HEAD --check
+```
+
+Se contrastaron además los límites de categorías con `difference`
+en memoria sobre 4.940 pares sintéticos válidos de tramo e incremento.
+Se enumeraron lectura, escritura y razonamiento ausentes o entre cero
+y el máximo, respetando el límite conjunto de caché. Con entradas y
+salidas de 3 en el tramo y 2 en el incremento, ambas comprobaciones
+coincidieron en 1.946 aceptaciones y 2.994 rechazos.
+
+```bash
+.venv/bin/python - <<'PY'
+from itertools import product
+from ai_dev_loop.scheduler.application.codex_rollout import _category_counts
+from ai_dev_loop.scheduler.domain.codex_usage import difference
+from ai_dev_loop.scheduler.domain.token_usage import ProviderNativeUsage
+
+def samples(n):
+    for read, write, reason in product([None, *range(n + 1)], repeat=3):
+        if (read or 0) + (write or 0) <= n:
+            yield ProviderNativeUsage(input_tokens=n, output_tokens=n,
+                cached_input_tokens=read, cache_write_input_tokens=write,
+                reasoning_output_tokens=reason)
+passed = rejected = 0
+for span, last in product(samples(3), samples(2)):
+    have, need = _category_counts(span), _category_counts(last)
+    fits = all(have[key] >= need[key] for key in have.keys() & need.keys())
+    try:
+        difference(span, last)
+    except ValueError:
+        assert not fits, (span, last)
+        rejected += 1
+    else:
+        assert fits, (span, last)
+        passed += 1
+print(passed, rejected, passed + rejected)
+PY
+```
+
+### Resultados y límites de la sexta corrección
+
+- F-07 corregido. El arnés original pasó 13/13 en 264,74 s sin
+  omisiones. Antes y después se verificó el SHA-256 del anexo
+  `7da40259a5f4ae610473b59ae396b4a444aa29c88d97308d5d2bd5a663cd5191`.
+  Coincidieron los 13 resultados de la tabla por caso sobre b764746.
+- F-03 pasó 3/3 con linaje 200 y sucesor 30. F-04 pasó 3/3 con
+  100 + 40 + 70 = 210. F-07 pasó 4/4 con sucesor 30 y linaje 130
+  ante contradicción o 140 con caché 3. F-28 pasó 3/3 con 20
+  parciales, sucesor 60 y linaje 180.
+- Pasaron 196 unitarias, incluidas las 22 nuevas. Ruff y formato
+  correctos en 468 archivos. Mypy pasó en 241 archivos.
+
+## Corrección posterior a la recuperación de 31.5 · F-03, F-07 y F-04
+
+Se conservó el trabajo recibido en el índice sobre `b764746`. El parche
+de recuperación permaneció intacto y no se volvió a aplicar. SHA-256
+`737b0964483fc7193b43ade47eaa379453994cb9b6611c1c53b89e67f8d72310`.
+
+### Reproducción y causa
+
+Antes de cambiar producción fallaron 18 de las 44 integraciones nuevas.
+Las otras 26 sirvieron como controles positivos. Se usaron las fixtures
+de 31.5 con `_run_local_steps`, proveedores simulados y SQLite temporal.
+
+- **F-03.** Los dos retornos tempranos por hueco global o tarea ajena
+  guardaban el cierre sin calcular antes el acumulado autenticado.
+  En los cuatro casos con tarea ajena, el cierre 150 por debajo de 170
+  autorizaba 60 para el sucesor y dejaba 230 en vista previa y SQLite.
+  Ocurría con aviso único y sin último incremento, y también con dos
+  incrementos contradictorios de 10 y 20, en histórico y selección vigente.
+- **F-07.** Después del conflicto se conservaban límites individuales,
+  pero se perdía la relación entre lectura y escritura de caché del mismo
+  incremento. Fallaron 4 de 12 unitarias y 12 de 36 integraciones conjuntas.
+  Con escritura final 45, solo ABC y BAC detectaban el exceso. ACB, BCA,
+  CAB y CBA aceptaban el cierre. La captura y la congelación coincidían en
+  el error. Con escritura final 42 pasaban todos los órdenes.
+- **F-04.** La corrección previa conservaba la base 100 ante duplicados
+  pero la resta de los extremos perdía la caché del incremento directo.
+  En ambos órdenes, la captura en vivo perdía la caché 3 del aporte 10,
+  mientras que la recuperación opcional la conservaba. Los dos controles
+  de aporte 40 con último incremento 10 ya pasaban.
+
+### Cambios y cobertura permanente
+
+**F-03.** En `scheduler/application/codex_rollout_recovery.py`,
+`_apply_match` verifica el límite inferior reconstruido antes de todas las
+llamadas a `_preserve_closed_endpoint`. Un cierre por debajo del límite
+mantiene la discontinuidad. El siguiente punto que lo supera puede abrir
+una nueva resta, pero no acredita el tramo que cruza el retroceso.
+`test_f03_foreign_close_below_floor` cubre el cierre en 150 después de
+la tarea ajena de 130 y la variante con avance global a 140 y cierre en
+160. Ambos conservan 100 + 70 y dejan desconocidos el fallo posterior
+y el salto a 210.
+
+**F-07.** En `scheduler/application/codex_rollout.py`, `_LocalCounter`
+registra desde el primer aviso los mínimos de lectura y escritura
+complementarias para iguales entradas y salidas, con razonamiento igual
+o ausente. Los mínimos permiten comprobar el máximo exigido fuera de
+caché sin recorrer de nuevo los avisos ni conservar sus cuerpos. Cada
+aviso actualiza y comprueba las restricciones frente al mismo tramo,
+incluso después de una contradicción. Cada fusión se vuelve a validar.
+El conflicto sigue impidiendo atribuir el incremento. Se conservan los
+límites de registros, bytes y tiempo del lector.
+
+En `test_f07_joint_cache_constraints`, el tramo de 80 aumenta la lectura
+en 40 y la escritura en 35 o 32. Los dos avisos de 10 acreditan juntos
+una lectura y una escritura. Requieren ocho entradas fuera de caché.
+Cinco son insuficientes y ocho son compatibles.
+`test_f07_merged_cache_must_fit_existing_span` comprueba la fusión cuando
+el tramo ya incluía ambas categorías. La integración
+`test_f07_enriched_endpoint_rechecks_conflicting_increments` cubre los
+seis órdenes para cada uno de los cuatro extremos y las tres rutas.
+
+**F-04.** `_interval` guarda `local_increment` en `RolloutInterval` solo
+cuando coincide en entradas y salidas y completa la evidencia. Se
+verifican el extremo final y la resta. `scheduler/domain/codex_usage.py`
+valida el intervalo y `attribute` enriquece únicamente el aporte de
+igual tamaño tras resolver la base efectiva. Los dos esquemas v1 de
+límite y corte de worker incorporan el campo opcional, omitido cuando
+falta para conservar la representación previa. No cambian los acumulados
+ni el esquema SQLite. `test_f04_direct_increment_preserves_original_endpoints`
+comprueba lectura anterior, base y extremo sin caché y rechazo de evidencia
+incompatible. Durante la corrección fallaron sus dos órdenes al añadir
+el control de caché directa 3 con extremo 2. Se corrigió esa validación.
+`test_f04_live_direct_cache` contrasta SQLite en vivo, las dos vistas
+previas y SQLite tras el recálculo sintético.
+
+### Comandos de validación
+
+Desde la raíz, con la `.venv` existente y sin instalación. Se usó
+`env -i`, `PATH="$PWD/.venv/bin:/usr/bin:/bin"`,
+`PYTHONPATH="$PWD/src:$PWD"`, `LANG=C.UTF-8` y raíces privadas
+desechables bajo `/tmp`. Cada proceso de pruebas tuvo sus propios HOME,
+CODEX_HOME, XDG_CONFIG_HOME, XDG_STATE_HOME, XDG_DATA_HOME,
+XDG_CACHE_HOME, TMPDIR, TEMP, TMP y directorio de pytest.
+Las cachés de bytecode, mypy y Ruff quedaron fuera del repositorio.
+El arnés original se ejecutó sin bytecode en un único proceso y se repitió
+después de la comprobación adicional de F-04. Las pruebas permanentes
+no usan AUDIT_ROOT.
+
+```bash
+check=(.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short)
+sha256sum archive/implementation-history/plans/prompt_phase-31-5-astra-snapshot.txt tests/integration/build/phase31-5/test_audit_probe.py
+(
+  export AUDIT_ROOT="$ROOT" PYTHONDONTWRITEBYTECODE=1
+  unset PYTHONPYCACHEPREFIX
+  "${check[@]}" -s -vv --basetemp="$AUDIT_ROOT/pytest" tests/integration/build/phase31-5/test_audit_probe.py
+)
+"${check[@]}" --basetemp="$ROOT/pytest" tests/unit/scheduler/test_phase31_5_codex_recovery.py tests/unit/scheduler/test_phase31_2_evidence.py tests/unit/scheduler/test_phase31_1_deltas.py
+.venv/bin/ruff format --check .
+.venv/bin/ruff check .
+.venv/bin/mypy src
+git diff --check
+git diff --cached --check
+git diff HEAD --check
+```
+
+Selectores finales y reparto de integraciones en diez grupos disjuntos.
+Se usó `ROOT` distinto para cada lote y `d` distinto para cada grupo.
+El bloque de ejecución de cada grupo se lanzó en un proceso aislado
+para cada índice `i` de 0 a 9.
+
+```bash
+.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short --collect-only tests/integration/test_phase31_5_codex_recovery.py -k 'f03 or f04 or f07 or f28 or f19 or f22 or f27 or f10_recovered_zero or reviewer_quota or f21_counterless or r03_recovers or r03_final or f21_zero_quota' | grep '^tests/.*::' > "$ROOT/i5"
+.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short --collect-only tests/integration/test_phase31_2_failures.py -k 'failure_and_successor or reviewer_quota or stdout_gap or endpoints or fallback_successor or reasoning_delta or retry_gap or bootstrap_zero_quota or disagreement' | grep '^tests/.*::' > "$ROOT/i2"
+grep -E 'foreign_close_below_floor|live_direct_cache|enriched_endpoint' "$ROOT/i5" > "$ROOT/ids"
+grep -vE 'foreign_close_below_floor|live_direct_cache|enriched_endpoint' "$ROOT/i5" >> "$ROOT/ids"
+cat "$ROOT/i2" >> "$ROOT/ids"
+mapfile -t ids < <(sed -n "$((i+1))~10p" "$ROOT/ids")
+.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short -vv --basetemp="$d/pytest" -rs "${ids[@]}"
+```
+
+Para reproducir antes del cambio se usó la misma recogida y reparto con
+`-k 'foreign_close_below_floor or live_direct_cache or (enriched_endpoint and (45 or 42))'`
+en integración de 31.5 y `-k joint_cache_constraints` en unitarias de 31.5.
+Pasaron las 56 integraciones de la primera repetición con
+`-k 'foreign_close_below_floor or live_direct_cache or (enriched_endpoint)'`.
+Después se amplió la parametrización a los seis órdenes también para
+22 y 23 y a los cierres por hueco global. El control unitario adicional
+de F-04 se reprodujo con `-k direct_increment_preserves`.
+
+Los cuatro controles globales añadidos inicialmente después de la primera
+repetición fallaron también por separado con
+`-k 'foreign_close_below_floor and global'`. El aviso global caía justo
+después de la tarea sin contador. En esa posición marca actividad
+posterior y el acumulado 170 deja de ser una base probada. Para comprobar
+un hueco global con 170 ya acreditados se situó el avance tras la tarea
+ajena, sin cambiar las cifras esperadas ni la lógica de producción.
+Se repitieron los ocho casos, incluidos los cuatro originales con tarea
+ajena, en cuatro grupos de dos. Pasaron los ocho.
+
+```bash
+.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short --collect-only tests/integration/test_phase31_5_codex_recovery.py -k 'foreign_close_below_floor' | grep '^tests/.*::' > "$ROOT/ids"
+mapfile -t ids < <(sed -n "$((i+1))~4p" "$ROOT/ids")
+.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short -vv --basetemp="$d/pytest" -rs "${ids[@]}"
+.venv/bin/python -m pytest -q -p no:cacheprovider --tb=short --basetemp="$ROOT/pytest" tests/integration/test_phase31_5_codex_recovery.py tests/integration/test_phase31_2_failures.py -k 'f18_preview_bounds or f20_unflagged_v1_resume or (stopped_worker_restart and (frozen or timeout))'
+```
+
+### Evidencia final por hallazgo
+
+- **F-03 corregido.** Las ocho combinaciones de retroceso conservaron
+  170 en vista previa y SQLite. El importe del sucesor quedó desconocido.
+  En el arnés, el cierre posterior de 180 sí permite probar los 30 del
+  sucesor. Los tres casos dieron 200.
+- **F-07 corregido.** Pasaron las 72 integraciones de tres avisos.
+  Los seis órdenes dieron los mismos importes en cada ruta. El conflicto
+  entre últimos incrementos impide elegir 10 o 50. Con extremos compatibles,
+  la captura y vista ordinaria acreditan 80 por diferencia entre 100 y
+  180. La recuperación opcional excluye el incremento disputado y usa
+  el cierre válido para acreditar los 30 del sucesor.
+
+| Caché acumulada en 180 | Linaje en vivo y vista ordinaria | Linaje con recálculo opcional en las tres rutas |
+| --- | ---: | ---: |
+| Lectura 22 | 100 | 100 |
+| Lectura 23 | 210 | 130 |
+| Lectura 60 y escritura 45 | 100 | 100 |
+| Lectura 60 y escritura 42 | 210 | 130 |
+
+- **F-04 corregido.** Ambos órdenes conservaron 10 con caché 3 en
+  captura, vista ordinaria, vista opcional y SQLite tras el recálculo.
+  El sucesor aportó 100. En ambos controles de 40 se mantuvo la caché
+  desconocida y el sucesor aportó 70. Los cuatro linajes dieron 210.
+- **F-28 sin cambios.** Los tres controles del arnés conservaron 20
+  parciales, 60 del sucesor y linaje 180.
+
+El arnés coincidió con el anexo antes y después. SHA-256
+`7da40259a5f4ae610473b59ae396b4a444aa29c88d97308d5d2bd5a663cd5191`.
+Pasaron 13/13 en ambas ejecuciones, sin omisiones, en 189,40 s y
+232,05 s respectivamente. Los importes de la última ejecución fueron
+los siguientes. Un valor desconocido se excluye de la suma.
+
+| Casos del arnés | Aporte examinado | Sucesor | Linaje SQLite |
+| --- | --- | ---: | ---: |
+| f03-hist, f03-selected, f03-session-hist | Desconocido | 30 | 200 |
+| f04-single, f04-duplicate-init, f04-duplicate-failed | Inicial 100 y corrección 40 | 70 | 210 |
+| f07-low-high-hist, f07-high-low-hist | Desconocido | 30 | 130 |
+| f07-cache-rich-hist, f07-cache-poor-hist | 10 con caché 3 | 30 | 140 |
+| f28-absent-hist, f28-stdout-hist, f28-stdout-selected | 20 parciales | 60 | 180 |
+
+### Balance de validación
+
+- 212 unitarias aprobadas, incluidas las de cuotas, límites de categorías,
+  intervalos, congelación y compatibilidad de ambos esquemas v1.
+- El lote de 491 integraciones terminó con 479 aprobadas, 8 omisiones
+  existentes y los 4 fallos de preparación del control global señalados
+  arriba. Los cuatro IDs fallidos coinciden exactamente con los cuatro
+  controles globales aprobados en la repetición de 8/8. Por ID, tras la
+  repetición, pasaron 381 de 31.5 y 102 de 31.2. Los ocho `skip`
+  preexistentes son de `conflict_third` para razonamiento y cero en
+  `test_f07_repeated_quota_keeps_merged_optional_categories`.
+- Otras cuatro integraciones aprobadas verificaron los límites de lecturas,
+  la reanudación de la propuesta v1 y el corte de workers detenidos.
+  Ningún fallo pendiente en la selección. La suite global queda para
+  la puerta de integración.
+- Ruff sin incidencias, formato conforme en 468 archivos y mypy sin errores
+  en 241 archivos. Pasaron las tres comprobaciones de espacios del diff.
+- Solo se usaron datos sintéticos. Sin proveedores ni histórico reales,
+  publicación operativa, instalación, cambio de permisos del entorno ni
+  acciones manuales sobre el índice o el historial Git.

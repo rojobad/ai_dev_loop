@@ -10,7 +10,7 @@ import stat
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -384,6 +384,108 @@ def _checked_snapshot(
         raise _AttributionGap from exc
 
 
+def _category_counts(usage: ProviderNativeUsage) -> dict[str, int]:
+    """Known categories and their complements must each fit the measured span."""
+    inputs, outputs = usage.input_tokens, usage.output_tokens
+    assert inputs is not None and outputs is not None
+    read, write = usage.cached_input_tokens, usage.cache_write_input_tokens
+    reasoning = usage.reasoning_output_tokens
+    counts = {}
+    if read is not None:
+        counts["read"] = read
+        counts["other_than_read"] = inputs - read
+    if write is not None:
+        counts["write"] = write
+        counts["other_than_write"] = inputs - write
+    if read is not None and write is not None:
+        counts["neither_read_nor_write"] = inputs - read - write
+    if reasoning is not None:
+        counts["reasoning"] = reasoning
+        counts["other_output"] = outputs - reasoning
+    return counts
+
+
+@dataclass
+class _LocalCounter:
+    """Last-increment evidence belongs to one distinct task checkpoint."""
+
+    previous: ProviderNativeUsage | None
+    last: ProviderNativeUsage | None
+    conflict: bool = False
+    _minimum: dict[str, int] = field(default_factory=dict, init=False)
+
+    # Only complementary sparse snapshots can add a new joint cache bound.
+    # Index minima by input/output and compatible reasoning, never by notice.
+    _sparse: dict[tuple[int, int, int | None | str, str], int] = field(
+        default_factory=dict, init=False
+    )
+
+    def __post_init__(self) -> None:
+        if self.last is not None:
+            self._retain_constraints(self.last)
+
+    def _retain_constraints(self, last: ProviderNativeUsage) -> None:
+        counts = _category_counts(last)
+        if ("read" in counts) != ("write" in counts):
+            inputs, outputs = last.input_tokens, last.output_tokens
+            assert inputs is not None and outputs is not None
+            reason = last.reasoning_output_tokens
+            own, other = ("read", "write") if "read" in counts else ("write", "read")
+            # An omitted reasoning count matches every count. Otherwise only
+            # equal or omitted counts can describe the same increment.
+            for match in ("any",) if reason is None else (None, reason):
+                complement = self._sparse.get((inputs, outputs, match, other))
+                if complement is not None:
+                    remaining = inputs - counts[own] - complement
+                    if remaining >= 0:
+                        counts["neither_read_nor_write"] = max(
+                            remaining, counts.get("neither_read_nor_write", 0)
+                        )
+            for group in (reason, "any"):
+                key = (inputs, outputs, group, own)
+                self._sparse[key] = min(counts[own], self._sparse.get(key, inputs))
+        for name, value in counts.items():
+            self._minimum[name] = max(self._minimum.get(name, 0), value)
+
+    def repeat(self, end: ProviderNativeUsage, last: ProviderNativeUsage | None) -> None:
+        span = _checked_difference(end, self.previous) if self.previous is not None else end
+        # At an unchanged task origin a positive last usage is the preceding
+        # task's quota notice, even if a measured zero arrived first.
+        if (
+            self.previous is not None
+            and not (span.input_tokens or span.output_tokens)
+            and last is not None
+            and (last.input_tokens or last.output_tokens)
+        ):
+            return
+        if last is not None:
+            _checked_difference(span, last)
+            self._retain_constraints(last)
+        # Revalidate all constraints after either the endpoint or an increment
+        # gains categories. A conflict forbids attribution, not validation.
+        for name, available in _category_counts(span).items():
+            if available < self._minimum.get(name, 0):
+                raise _AttributionGap
+        if self.conflict:
+            return
+        if self.last is None:
+            self.last = last
+            return
+        if last is not None:
+            try:
+                self.last = merge_snapshot(self.last, last)
+            except ValueError:
+                self.conflict = True
+                self.last = None
+                return
+        _checked_difference(span, self.last)
+
+    def local_base(self, end: ProviderNativeUsage) -> ProviderNativeUsage | None:
+        if self.last is None or not (self.last.input_tokens or self.last.output_tokens):
+            return None
+        return _checked_difference(end, self.last)
+
+
 class _GlobalGap(ValueError):
     """A session snapshot includes unrelated activity with no measured task delta."""
 
@@ -417,7 +519,7 @@ def _interval(
     offset = 0
     count = 0
     timestamp = None
-    measured = False
+    counter: _LocalCounter | None = None
     global_update = False
     advanced_after_global = False
     for ordinal, line in enumerate(lines, 1):
@@ -483,7 +585,7 @@ def _interval(
             if active or not isinstance(task, str) or not task or len(task) > 256 or task in seen:
                 raise _AttributionGap
             seen.add(task)
-            measured = False
+            counter = None
             active = task
             historical = old
             if old:
@@ -558,7 +660,7 @@ def _interval(
             # A foreign task can be identified before its first counter.
             raise _AttributionGap
         if event in ("task_complete", "turn_aborted"):
-            if old and not measured:
+            if old and counter is None:
                 # Only the exact closed task in the digest-verified prefix
                 # can inherit its authenticated stdout endpoint. A later
                 # unmeasured task breaks continuity again.
@@ -581,45 +683,36 @@ def _interval(
             previous = current if current is not None else before
             if previous is not None:
                 delta = _checked_difference(value, previous)
-                if measured and not (delta.input_tokens or delta.output_tokens):
+                advanced = bool(delta.input_tokens or delta.output_tokens)
+                if not advanced:
                     value = _checked_snapshot(previous, value)
-                    if minimum == previous:
-                        minimum = value
-                    if not old and first_local == previous:
-                        first_local = value
-                    if last is None or (last.input_tokens or last.output_tokens):
-                        # Repeated notifications at one endpoint are not a new
-                        # local measurement and cannot prove a zero increment.
+                    if counter is None and last and (last.input_tokens or last.output_tokens):
+                        # A carried quota notice enriches the endpoint without
+                        # measuring the new task or establishing a local base.
                         current = value
-                        if (
-                            count == 1
-                            and last is not None
-                            and (last.input_tokens or last.output_tokens)
-                        ):
-                            try:
-                                before = _checked_difference(value, last)
-                                minimum = before
-                            except _AttributionGap:
-                                pass
                         continue
-                if global_update and not measured:
-                    advanced_after_global = bool(delta.input_tokens or delta.output_tokens)
+                if counter is not None and not advanced:
+                    current = value
+                    counter.repeat(current, last)
+                    if not old and count == 1:
+                        first_local = current
+                        # Only a global gap derives the start from last usage.
+                        # A verified task baseline must survive every repeat.
+                        if global_update:
+                            before = counter.local_base(current)
+                        if before is None:
+                            minimum = current
+                    continue
+                if global_update and counter is None:
+                    advanced_after_global = advanced
                     if not last or not (last.input_tokens or last.output_tokens):
                         before = None
                     else:
                         # Only the final increment corroborated by this task is certain.
                         before = _checked_difference(value, last)
-                if last and (delta.input_tokens or delta.output_tokens):
+                if last and advanced:
                     _checked_difference(delta, last)
-                if (
-                    not measured
-                    and not (delta.input_tokens or delta.output_tokens)
-                    and last
-                    and (last.input_tokens or last.output_tokens)
-                ):
-                    # Repeated quota snapshot carries the previous task's last usage.
-                    continue
-            measured = True
+            counter = _LocalCounter(previous, last)
             if not old:
                 count += 1
                 if count == 1:
@@ -680,7 +773,19 @@ def _interval(
         if global_update:
             raise _GlobalGap
         raise _AttributionGap
+    # A direct measurement can supply categories absent from the difference.
+    # Keep the original session endpoints intact for subsequent attempts.
+    increment = None
+    if counter is not None and counter.last is not None:
+        amount = _checked_difference(current, base)
+        last = counter.last
+        if last.input_tokens == amount.input_tokens and last.output_tokens == amount.output_tokens:
+            enriched = _checked_snapshot(amount, last)
+            if enriched != amount:
+                _checked_difference(current, last)
+                increment = last
     return RolloutInterval(
+        local_increment=increment,
         session_key=session_key(sid),
         turn_key=session_key(target),
         prefix=prefix,
@@ -827,9 +932,11 @@ class RecoveredTask:
     measured_at: str | None = None
     last_local: ProviderNativeUsage | None = None
     first_last: ProviderNativeUsage | None = None
+    first_last_conflict: bool = False
     local_base: ProviderNativeUsage | None = None
     global_gap: bool = False
     trailing_gap: bool = False
+    checkpoints: tuple[ProviderNativeUsage, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -942,7 +1049,9 @@ def _parse_recovered_tasks(
 ) -> tuple[list[RecoveredTask], str | None, tuple[str, ...]]:
     del prefix
     tasks: list[RecoveredTask] = []
+    checkpoints: list[ProviderNativeUsage] = []
     active: dict[str, object] | None = None
+    counter: _LocalCounter | None = None
     seen: set[str] = set()
     duplicates: set[str] = set()
     current: ProviderNativeUsage | None = None
@@ -1018,6 +1127,7 @@ def _parse_recovered_tasks(
                 prefix_end = len(consumed) - len(line)
                 finished = _recovered_task_from_active(
                     active,
+                    checkpoints=tuple(checkpoints),
                     prefix=_consumed_prefix(consumed[:prefix_end]),
                     prior=prior_prefix,
                     stop=None,
@@ -1040,6 +1150,8 @@ def _parse_recovered_tasks(
                 continue
             seen.add(task)
             last_closed = None
+            counter = None
+            checkpoints = []
             active = {
                 "turn": task,
                 "model": None,
@@ -1088,7 +1200,6 @@ def _parse_recovered_tasks(
                         same_totals = (
                             current.input_tokens == value.input_tokens
                             and current.output_tokens == value.output_tokens
-                            and current.total_tokens == value.total_tokens
                         )
                         if same_totals:
                             value = merge_snapshot(current, value)
@@ -1105,7 +1216,7 @@ def _parse_recovered_tasks(
                         if delta.input_tokens or delta.output_tokens:
                             global_gap = True
                             if last_closed is not None:
-                                last_closed = _replace_task_flag(last_closed, trailing_gap=True)
+                                last_closed = replace(last_closed, trailing_gap=True)
                                 if tasks and tasks[-1].turn_key == last_closed.turn_key:
                                     tasks[-1] = last_closed
                     elif current is None:
@@ -1117,7 +1228,7 @@ def _parse_recovered_tasks(
                             _checked_difference(value, last)
                         if last_closed is not None and positive:
                             global_gap = True
-                            last_closed = _replace_task_flag(last_closed, trailing_gap=True)
+                            last_closed = replace(last_closed, trailing_gap=True)
                             if tasks and tasks[-1].turn_key == last_closed.turn_key:
                                 tasks[-1] = last_closed
                         elif last_closed is None and positive:
@@ -1150,75 +1261,42 @@ def _parse_recovered_tasks(
                     same_totals = (
                         previous.input_tokens == value.input_tokens
                         and previous.output_tokens == value.output_tokens
-                        and previous.total_tokens == value.total_tokens
                     )
                     if same_totals:
                         value = merge_snapshot(previous, value)
-                    if same_totals and active.get("count") and last is None:
-                        # Merge compatible optional categories, then ignore the
-                        # repeat as a new local measurement.
-                        active["end"] = value
-                        if active.get("count") == 1:
+                    if same_totals and counter is not None:
+                        counter.repeat(value, last)
+                        checkpoints[-1] = value
+                        active["end"] = current = value
+                        active["last_local"] = counter.last
+                        if active["count"] == 1:
                             active["first_local"] = value
-                            _refresh_derived_local_base(active, value)
-                        current = value
+                            active["first_last"] = counter.last
+                            active["first_last_conflict"] = counter.conflict
+                            active["local_base"] = counter.local_base(value)
                         continue
                     delta = _checked_difference(value, previous)
                     if last and (delta.input_tokens or delta.output_tokens):
                         _checked_difference(delta, last)
-                    if (
-                        not (delta.input_tokens or delta.output_tokens)
-                        and last
-                        and (last.input_tokens or last.output_tokens)
-                    ):
-                        # Repeated quota notification carries the previous last usage.
-                        active["end"] = value
-                        if active.get("count") == 1:
-                            active["first_local"] = value
-                            if last is not None:
-                                active["last_local"] = last
-                                active["first_last"] = last
-                            _refresh_derived_local_base(active, value)
-                        current = value
+                    if same_totals and last and (last.input_tokens or last.output_tokens):
+                        # A quota repeat from the preceding task is not local.
+                        active["end"] = current = value
                         continue
-                    if (
-                        active.get("global_gap")
-                        and not active.get("ambiguous_gap")
-                        and last
-                        and (last.input_tokens or last.output_tokens)
-                        and not active.get("count")
-                    ):
-                        active["base"] = _checked_difference(value, last)
-                        active["last_local"] = last
-                        active["local_base"] = active["base"]
-                elif last and (last.input_tokens or last.output_tokens):
-                    _checked_difference(value, last)
-                    active["last_local"] = last
-                    if not active.get("count"):
-                        active["local_base"] = _checked_difference(value, last)
-            except (ValueError, _AttributionGap):
+                counter = _LocalCounter(previous, last)
+                checkpoints.append(value)
+                count = active["count"]
+                active["count"] = (count if isinstance(count, int) else 0) + 1
+                if active["count"] == 1:
+                    active["first_local"] = value
+                    active["first_last"] = last
+                    active["local_base"] = counter.local_base(value)
+                elif active.get("ambiguous_gap") or active["local_base"] is None:
+                    # A later last usage must not shrink an in-task span.
+                    active["local_base"] = active["first_local"]
+            except ValueError:
                 diagnostic = "codex_rollout_attribution_gap"
                 break
-            count = active["count"]
-            active["count"] = (count if isinstance(count, int) else 0) + 1
-            if active["count"] == 1:
-                active["first_local"] = value
-                if last is not None and (last.input_tokens or last.output_tokens):
-                    active["first_last"] = last
-                    try:
-                        active["local_base"] = _checked_difference(value, last)
-                    except (ValueError, _AttributionGap):
-                        diagnostic = "codex_rollout_attribution_gap"
-                        break
-            elif active.get("count") != 1 and isinstance(
-                active.get("first_local"), ProviderNativeUsage
-            ):
-                if active.get("ambiguous_gap") or active.get("local_base") is None:
-                    # After an ambiguous span, keep the independent in-task
-                    # checkpoint. A later last-usage event does not shrink it.
-                    active["local_base"] = active["first_local"]
-            if last is not None:
-                active["last_local"] = last
+            active["last_local"] = last
             active["end"] = value
             active["measured_at"] = at.isoformat()
             current = value
@@ -1229,6 +1307,7 @@ def _parse_recovered_tasks(
                 break
             finished = _recovered_task_from_active(
                 active,
+                checkpoints=tuple(checkpoints),
                 prefix=_consumed_prefix(consumed),
                 prior=prior_prefix,
                 stop=at.isoformat(),
@@ -1242,6 +1321,7 @@ def _parse_recovered_tasks(
         tasks.append(
             _recovered_task_from_active(
                 active,
+                checkpoints=tuple(checkpoints),
                 prefix=_consumed_prefix(consumed),
                 prior=prior_prefix,
                 stop=None,
@@ -1253,21 +1333,10 @@ def _parse_recovered_tasks(
     return tasks, diagnostic, tuple(sorted(duplicates))
 
 
-def _refresh_derived_local_base(active: dict[str, object], end: ProviderNativeUsage) -> None:
-    last = active.get("first_last") or active.get("last_local")
-    if not isinstance(last, ProviderNativeUsage):
-        return
-    if not (last.input_tokens or last.output_tokens):
-        return
-    try:
-        active["local_base"] = _checked_difference(end, last)
-    except _AttributionGap:
-        return
-
-
 def _recovered_task_from_active(
     active: dict[str, object],
     *,
+    checkpoints: tuple[ProviderNativeUsage, ...],
     prefix: RolloutPrefix,
     prior: RolloutPrefix | None,
     stop: str | None,
@@ -1275,6 +1344,7 @@ def _recovered_task_from_active(
 ) -> RecoveredTask:
     return RecoveredTask(
         turn_key=session_key(str(active["turn"])),
+        checkpoints=checkpoints,
         model=active["model"] if isinstance(active["model"], str) else None,
         start=str(active["start"]),
         stop=stop,
@@ -1291,6 +1361,7 @@ def _recovered_task_from_active(
         last_local=active["last_local"]
         if isinstance(active["last_local"], ProviderNativeUsage)
         else None,
+        first_last_conflict=bool(active.get("first_last_conflict")),
         first_last=active["first_last"]
         if isinstance(active["first_last"], ProviderNativeUsage)
         else None,
@@ -1299,28 +1370,6 @@ def _recovered_task_from_active(
         else None,
         global_gap=bool(active.get("global_gap")),
         trailing_gap=False,
-    )
-
-
-def _replace_task_flag(task: RecoveredTask, *, trailing_gap: bool) -> RecoveredTask:
-    return RecoveredTask(
-        turn_key=task.turn_key,
-        model=task.model,
-        start=task.start,
-        stop=task.stop,
-        closed=task.closed,
-        count=task.count,
-        base=task.base,
-        end=task.end,
-        first_local=task.first_local,
-        prefix=task.prefix,
-        prior=task.prior,
-        measured_at=task.measured_at,
-        last_local=task.last_local,
-        first_last=task.first_last,
-        local_base=task.local_base,
-        global_gap=task.global_gap,
-        trailing_gap=trailing_gap,
     )
 
 

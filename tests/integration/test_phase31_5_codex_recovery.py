@@ -12,6 +12,7 @@ import sys
 import tarfile
 import threading
 from datetime import UTC, datetime, timedelta
+from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
@@ -6579,7 +6580,9 @@ def test_f28_open_two_measurements_keep_partial_twenty(
 
 
 @pytest.mark.parametrize("historical", [False, True])
-@pytest.mark.parametrize("session_scope", [False, True])
+@pytest.mark.parametrize(
+    ("session_scope", "with_stdout"), [(False, False), (True, False), (True, True)]
+)
 def test_f28_foreign_model_keeps_both_local_increments(
     git_repo,
     scheduler_paths,
@@ -6588,6 +6591,7 @@ def test_f28_foreign_model_keeps_both_local_increments(
     tmp_path,
     historical: bool,
     session_scope: bool,
+    with_stdout: bool,
 ) -> None:
     if historical:
         _simulate_pre_31_2(monkeypatch)
@@ -6605,8 +6609,9 @@ def test_f28_foreign_model_keeps_both_local_increments(
             ]
         ),
     )
-    monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_SEQUENCE", "success,fail,success")
-    stdout = [usage(100), None, usage(210) if session_scope else usage(60)]
+    failure = "fail_after_usage" if with_stdout else "fail"
+    monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_SEQUENCE", f"success,{failure},success")
+    stdout = [usage(100), usage(150) if with_stdout else None, usage(210 if session_scope else 60)]
     monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_USAGE_SEQUENCE_JSON", json.dumps(stdout))
     monkeypatch.setenv("FAKE_CODEX_REVIEW_SEQUENCE", "findings,no_findings")
     source = _submit(git_repo, scheduler_paths)
@@ -6650,3 +6655,716 @@ def test_f28_foreign_model_keeps_both_local_increments(
     assert correction.coverage == "partial"
     assert correction.known_total_tokens == 20
     del blocked
+
+
+def _run_local_steps(
+    git_repo,
+    paths,
+    fake_clis,
+    monkeypatch,
+    tmp_path,
+    *,
+    steps,
+    stdout,
+    historical=False,
+    totals=None,
+):
+    """Exercise launch through settlement with one or two failed corrections."""
+    if historical:
+        _simulate_pre_31_2(monkeypatch)
+    failures = len(stdout) - 2
+    if totals is None:
+        totals = [100, 140, 180, 210] if failures == 2 else [100, 140, 210]
+    _with_rollouts(fake_clis, monkeypatch, tmp_path, "IMPLEMENTER", totals)
+    monkeypatch.setenv("EXPLICIT_TURN", "1")
+    if failures == 2:
+        monkeypatch.setenv("NO_TARGET", "1")
+    modes = ["fail_after_usage" if amount is not None else "fail" for amount in stdout[1:-1]]
+    monkeypatch.setenv("LOCAL_STEPS_BY_COUNTER", json.dumps(steps))
+    monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_SEQUENCE", ",".join(["success", *modes, "success"]))
+    monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_USAGE_SEQUENCE_JSON", json.dumps(stdout))
+    monkeypatch.setenv("FAKE_CODEX_REVIEW_SEQUENCE", "findings,no_findings")
+    source = _submit(git_repo, paths)
+    start_run(source, db_path=paths["db_path"])
+
+    def now():
+        return datetime.fromisoformat(_CLOCK) if historical else datetime.now(UTC)
+
+    tick = _tick(git_repo, paths, now_factory=now)
+    runs = _drive_forced_successors(tick, source, now(), failures)
+    _checkpoint(paths["db_path"])
+    if historical:
+        _align_rollout_clock()
+        _make_historical(paths["db_path"])
+        _checkpoint(paths["db_path"])
+    return runs
+
+
+@pytest.mark.parametrize("historical", [True, False], ids=["hist", "selected"])
+@pytest.mark.parametrize("session_scope", [False, True], ids=["turn", "session"])
+def test_f03_local_rollback_cannot_overlap_predecessor(
+    git_repo, scheduler_paths, fake_clis, monkeypatch, tmp_path, historical, session_scope
+):
+    if not session_scope:
+        monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
+    source, failed, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        historical=historical,
+        steps={"2": [{"total": usage(n), "last": usage(10)} for n in (150, 180)]},
+        stdout=[
+            usage(100),
+            usage(170 if session_scope else 70),
+            None,
+            usage(210 if session_scope else 30),
+        ],
+    )
+    preview = _preview_rollouts(scheduler_paths)
+    assert sorted(a.corrected.total_tokens for a in _implementer_rows(preview, source)) == [70, 100]
+    (disputed,) = _implementer_rows(preview, failed)
+    assert disputed.corrected.total_tokens is None
+    assert "codex_counter_discontinuity" in disputed.diagnostics
+    assert _run_implementer_amount(preview, successor) == 30
+    _publish_rollouts(scheduler_paths, preview)
+    assert _sqlite_implementer_correction(scheduler_paths, failed).known_total_tokens is None
+    assert _sqlite_implementer_correction(scheduler_paths, successor).known_total_tokens == 30
+    assert _lineage_total(scheduler_paths, successor) == 200
+
+
+@pytest.mark.parametrize(
+    "duplicate", [None, 0, 1], ids=["single", "duplicate-init", "duplicate-failed"]
+)
+def test_f04_repeated_last_preserves_task_base(
+    git_repo, scheduler_paths, fake_clis, monkeypatch, tmp_path, duplicate
+):
+    source, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        steps={
+            str(i): [{"total": usage(n), "last": usage(10)}] * (2 if duplicate == i else 1)
+            for i, n in enumerate((100, 140))
+        },
+        stdout=[usage(100), None, usage(210)],
+    )
+    assert _sqlite_implementer_initial(scheduler_paths, source).known_total_tokens == 100
+    assert _sqlite_implementer_correction(scheduler_paths, source).known_total_tokens == 40
+    assert _lineage_total(scheduler_paths, successor) == 210
+    plain = _preview(scheduler_paths)
+    recovered = _preview_rollouts(scheduler_paths)
+    for preview in (plain, recovered):
+        assert {a.stage: a.corrected.total_tokens for a in _implementer_rows(preview, source)} == {
+            "initial": 100,
+            "correction": 40,
+        }
+        assert _run_implementer_amount(preview, successor) == 70
+    _publish_rollouts(scheduler_paths, recovered)
+    assert _lineage_total(scheduler_paths, successor) == 210
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("conflict", [False, True], ids=["cache", "conflict"])
+@pytest.mark.parametrize("historical", [True, False], ids=["hist", "selected"])
+def test_f07_last_usage_is_order_independent(
+    git_repo, scheduler_paths, fake_clis, monkeypatch, tmp_path, reverse, conflict, historical
+):
+    total = usage(180) if conflict else _cache_usage(180, 23)
+    increments = [usage(10), usage(50)] if conflict else [_cache_usage(10, 3), usage(10)]
+    if reverse:
+        increments.reverse()
+    source, failed, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        historical=historical,
+        steps={"2": [{"total": total, "last": last} for last in increments]},
+        stdout=[usage(100), None, None, usage(210)],
+    )
+    preview = _preview_rollouts(scheduler_paths)
+    assert {a.stage: a.corrected.total_tokens for a in _implementer_rows(preview, source)} == {
+        "initial": 100,
+        "correction": None,
+    }
+    (recovered,) = _implementer_rows(preview, failed)
+    expected = (None, None) if conflict else (10, 3)
+    assert (recovered.corrected.total_tokens, recovered.corrected.cache_read) == expected
+    assert recovered.classification == ("unknown" if conflict else "partial")
+    assert _run_implementer_amount(preview, successor) == 30
+    _publish_rollouts(scheduler_paths, preview)
+    row = _sqlite_implementer_correction(scheduler_paths, failed)
+    assert (row.known_total_tokens, row.categories["cache_read"].known_total) == expected
+    assert _lineage_total(scheduler_paths, successor) == (130 if conflict else 140)
+
+
+@pytest.mark.parametrize("historical", [True, False], ids=["hist", "selected"])
+@pytest.mark.parametrize(
+    ("totals", "matching", "turn", "partial", "following", "lineage"),
+    [
+        ((150, 180), True, False, None, 30, 200),
+        ((150, 160), False, False, None, None, 170),
+        ((150, 180, 190), False, False, 10, 20, 200),
+        ((150, 180, 190), True, False, 10, 20, 200),
+        ((150, 180, 190), False, True, 10, 20, 200),
+    ],
+    ids=["stdout", "regressed-close", "suffix", "suffix-stdout", "suffix-turn"],
+)
+def test_f03_rollback_boundaries(
+    git_repo,
+    scheduler_paths,
+    fake_clis,
+    monkeypatch,
+    tmp_path,
+    historical,
+    totals,
+    matching,
+    turn,
+    partial,
+    following,
+    lineage,
+):
+    if turn:
+        monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
+    source, failed, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        historical=historical,
+        steps={"2": [{"total": usage(n), "last": usage(10)} for n in totals]},
+        stdout=[
+            usage(100),
+            usage(70 if turn else 170),
+            usage(totals[-1]) if matching else None,
+            usage(20 if turn else 210),
+        ],
+    )
+    preview = _preview_rollouts(scheduler_paths)
+    (first,) = _implementer_rows(preview, failed)
+    (next_row,) = _implementer_rows(preview, successor)
+    _publish_rollouts(scheduler_paths, preview)
+    actual = (
+        _sqlite_implementer_correction(scheduler_paths, failed).known_total_tokens,
+        _sqlite_implementer_correction(scheduler_paths, successor).known_total_tokens,
+        _lineage_total(scheduler_paths, successor),
+    )
+    assert actual == (partial, following, lineage)
+    assert (first.corrected.total_tokens, next_row.corrected.total_tokens) == (partial, following)
+    assert first.classification == ("unknown" if partial is None else "partial")
+    assert _sqlite_implementer_correction(scheduler_paths, source).known_total_tokens == 70
+
+
+@pytest.mark.parametrize("increments", [(0, 10), (10, 0)])
+def test_f04_zero_with_carried_quota(
+    git_repo, scheduler_paths, fake_clis, monkeypatch, tmp_path, increments
+):
+    source, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        steps={
+            "0": [{"total": usage(100), "last": usage(10)}],
+            "1": [{"total": usage(100), "last": usage(n)} for n in increments],
+        },
+        stdout=[usage(100), None, usage(210)],
+    )
+
+    def amounts():
+        return (
+            _sqlite_implementer_correction(scheduler_paths, source).known_total_tokens,
+            _sqlite_implementer_correction(scheduler_paths, successor).known_total_tokens,
+            _lineage_total(scheduler_paths, successor),
+        )
+
+    live = amounts()
+    plain = _preview(scheduler_paths)
+    recovered = _preview_rollouts(scheduler_paths)
+    _publish_rollouts(scheduler_paths, recovered)
+    assert (live, amounts()) == ((0, 110, 210), (0, 110, 210))
+    for preview in (plain, recovered):
+        assert {a.stage: a.corrected.total_tokens for a in _implementer_rows(preview, source)} == {
+            "initial": 100,
+            "correction": 0,
+        }
+        assert _run_implementer_amount(preview, successor) == 110
+
+
+@pytest.mark.parametrize("historical", [True, False], ids=["hist", "selected"])
+@pytest.mark.parametrize("turn", [True, False], ids=["turn", "session"])
+@pytest.mark.parametrize("conflict", [True, False], ids=["conflict", "cache"])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_f07_sparse_notices(
+    git_repo, scheduler_paths, fake_clis, monkeypatch, tmp_path, historical, turn, conflict, reverse
+):
+    if turn:
+        monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
+    steps = [
+        {"total": usage(180), "last": usage(10) if conflict else _cache_usage(10, 3)},
+        {"total": usage(180), "last": usage(50 if conflict else 10)},
+    ]
+    if conflict:
+        steps[1]["total"].pop("total_tokens")
+    _, failed, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        historical=historical,
+        steps={"2": steps[::-1] if reverse else steps},
+        stdout=[usage(100), None, None, usage(30 if turn else 210)],
+    )
+    preview = _preview_rollouts(scheduler_paths)
+    (recovered,) = _implementer_rows(preview, failed)
+    _publish_rollouts(scheduler_paths, preview)
+    row = _sqlite_implementer_correction(scheduler_paths, failed)
+    expected = (None, None, 130) if conflict else (10, 3, 140)
+    assert (
+        row.known_total_tokens,
+        row.categories["cache_read"].known_total,
+        _lineage_total(scheduler_paths, successor),
+    ) == expected
+    assert (recovered.corrected.total_tokens, recovered.corrected.cache_read) == expected[:2]
+    assert recovered.classification == ("unknown" if conflict else "partial")
+    assert _run_implementer_amount(preview, successor) == 30
+    if not turn:
+        assert recovered.observed_cumulative.cache_read is None
+
+
+@pytest.mark.parametrize("historical", [True, False], ids=["hist", "selected"])
+@pytest.mark.parametrize("turn", [True, False], ids=["turn", "session"])
+def test_f03_rollback_before_global_advance(
+    git_repo, scheduler_paths, fake_clis, monkeypatch, tmp_path, historical, turn
+):
+    if turn:
+        monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
+    # The fake emits AFTER_CLOSE for the task configured with total 140.
+    monkeypatch.setenv("AFTER_CLOSE", json.dumps({"total_token_usage": usage(190)}))
+    source, failed, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        totals=[100, 125, 140, 210],
+        historical=historical,
+        steps={
+            "2": [{"total": usage(n), "last": usage(10)} for n in (150, 180)],
+            "3": [{"total": usage(210), "last": usage(20)}],
+        },
+        stdout=[usage(100), usage(70 if turn else 170), None, usage(20 if turn else 210)],
+    )
+    preview = _preview_rollouts(scheduler_paths)
+    _publish_rollouts(scheduler_paths, preview)
+    assert _lineage_total(scheduler_paths, successor) == 190
+    assert _sqlite_implementer_correction(scheduler_paths, source).known_total_tokens == 70
+    assert _sqlite_implementer_correction(scheduler_paths, failed).known_total_tokens is None
+    assert _sqlite_implementer_correction(scheduler_paths, successor).known_total_tokens == 20
+    assert _run_implementer_amount(preview, failed) is None
+    assert _run_implementer_amount(preview, successor) == 20
+
+
+@pytest.mark.parametrize("quota_first", [True, False])
+def test_f04_carried_quota_enriches_zero_endpoint(
+    git_repo, scheduler_paths, fake_clis, monkeypatch, tmp_path, quota_first
+):
+    quota = {"total": _cache_usage(100, 5), "last": usage(10)}
+    zero = {"total": usage(100), "last": usage(0)}
+    source, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        steps={
+            "0": [{"total": usage(100), "last": usage(10)}],
+            "1": [quota, zero] if quota_first else [zero, quota],
+            "2": [{"total": _cache_usage(210, 15)}],
+        },
+        stdout=[usage(100), None, usage(210)],
+    )
+
+    def amounts():
+        row = _sqlite_implementer_correction(scheduler_paths, successor)
+        return (
+            _sqlite_implementer_correction(scheduler_paths, source).known_total_tokens,
+            row.known_total_tokens,
+            row.categories["cache_read"].known_total,
+            _lineage_total(scheduler_paths, successor),
+        )
+
+    live = amounts()
+    plain = _preview(scheduler_paths)
+    recovered = _preview_rollouts(scheduler_paths)
+    _publish_rollouts(scheduler_paths, recovered)
+    assert live == amounts() == (0, 110, 10, 210)
+    for preview in (plain, recovered):
+        assert {a.stage: a.corrected.total_tokens for a in _implementer_rows(preview, source)} == {
+            "initial": 100,
+            "correction": 0,
+        }
+        (following,) = _implementer_rows(preview, successor)
+        assert (following.corrected.total_tokens, following.corrected.cache_read) == (110, 10)
+
+
+@pytest.mark.parametrize("historical", [True, False], ids=["hist", "selected"])
+@pytest.mark.parametrize("scope", ["turn", "session", "session-no-cache"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_f07_known_base_direct_cache(
+    git_repo, scheduler_paths, fake_clis, monkeypatch, tmp_path, historical, scope, reverse
+):
+    turn = scope == "turn"
+    if turn:
+        monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
+    start = _cache_usage(100, 5) if scope == "session" else usage(100)
+    notices = [{"total": usage(110), "last": last} for last in (_cache_usage(10, 3), usage(10))]
+    source, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        historical=historical,
+        steps={"0": [{"total": start}], "1": notices[::-1] if reverse else notices},
+        stdout=[start, None, usage(100 if turn else 210)],
+    )
+    preview = _preview_rollouts(scheduler_paths)
+    (failed,) = [row for row in _implementer_rows(preview, source) if row.stage == "correction"]
+    _publish_rollouts(scheduler_paths, preview)
+    row = _sqlite_implementer_correction(scheduler_paths, source)
+    assert (row.known_total_tokens, row.categories["cache_read"].known_total) == (10, 3)
+    assert (failed.corrected.total_tokens, failed.corrected.cache_read) == (10, 3)
+    if not turn:
+        assert failed.observed_cumulative.cache_read is None
+    assert _run_implementer_amount(preview, successor) == 100
+    assert _sqlite_implementer_correction(scheduler_paths, successor).known_total_tokens == 100
+    assert _lineage_total(scheduler_paths, successor) == 210
+
+
+@pytest.mark.parametrize("turn", [True, False], ids=["turn", "session"])
+@pytest.mark.parametrize("conflict", [True, False], ids=["conflict", "smaller"])
+def test_f07_known_base_rejects_unproven_cache(
+    git_repo, scheduler_paths, fake_clis, monkeypatch, tmp_path, turn, conflict
+):
+    if turn:
+        monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
+    end = 110 if conflict else 140
+    increments = [_cache_usage(10, 3), _cache_usage(10, 4) if conflict else usage(10)]
+    source, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        historical=True,
+        steps={"1": [{"total": usage(end), "last": last} for last in increments]},
+        stdout=[usage(100), None, usage(210 - end if turn else 210)],
+    )
+    preview = _preview_rollouts(scheduler_paths)
+    (failed,) = [row for row in _implementer_rows(preview, source) if row.stage == "correction"]
+    expected = None if conflict else 40
+    assert (failed.corrected.total_tokens, failed.corrected.cache_read) == (expected, None)
+    assert _run_implementer_amount(preview, successor) == 210 - end
+    _publish_rollouts(scheduler_paths, preview)
+    row = _sqlite_implementer_correction(scheduler_paths, source)
+    assert (row.known_total_tokens, row.categories["cache_read"].known_total) == (expected, None)
+    assert _lineage_total(scheduler_paths, successor) == (200 if conflict else 210)
+
+
+@pytest.mark.parametrize("historical", [True, False], ids=["hist", "selected"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["rich-first", "sparse-first"])
+@pytest.mark.parametrize(
+    ("stdout", "prefix", "end", "lineage"),
+    [
+        ((100, 10, 70), [], 140, 180),
+        ((100, None, None, 30), [{"total": usage(170)}], 180, 140),
+        (
+            (100, 70, None, 30),
+            [{"total": usage(n), "last": usage(10)} for n in (150, 170)],
+            180,
+            210,
+        ),
+    ],
+    ids=["stdout", "gap", "rollback"],
+)
+def test_f07_turn_duplicate_cache_on_demonstrated_amount(
+    git_repo,
+    scheduler_paths,
+    fake_clis,
+    monkeypatch,
+    tmp_path,
+    historical,
+    reverse,
+    stdout,
+    prefix,
+    end,
+    lineage,
+):
+    monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
+    notices = [{"total": usage(end), "last": last} for last in (_cache_usage(10, 3), usage(10))]
+    if reverse:
+        notices.reverse()
+    *_, failed, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        historical=historical,
+        steps={str(len(stdout) - 2): [*prefix, *notices]},
+        stdout=[usage(n) if n is not None else None for n in stdout],
+    )
+    preview = _preview_rollouts(scheduler_paths)
+    (row,) = [r for r in _implementer_rows(preview, failed) if r.stage == "correction"]
+    assert preview.fit_to_publish
+    assert (row.corrected.total_tokens, row.corrected.cache_read) == (10, 3)
+    assert row.classification == ("partial" if prefix else "known")
+    assert _run_implementer_amount(preview, successor) == stdout[-1]
+
+    _publish_rollouts(scheduler_paths, preview)
+    stored = _sqlite_implementer_correction(scheduler_paths, failed)
+    assert (stored.known_total_tokens, stored.categories["cache_read"].known_total) == (10, 3)
+    assert (
+        _sqlite_implementer_correction(scheduler_paths, successor).known_total_tokens == stdout[-1]
+    )
+    assert _lineage_total(scheduler_paths, successor) == lineage
+    assert stored.coverage == ("partial" if prefix else "complete")
+
+
+@pytest.mark.parametrize("conflict", [False, True], ids=["sparse", "conflict"])
+def test_f07_turn_stdout_smaller_than_session_jump(
+    git_repo, scheduler_paths, fake_clis, monkeypatch, tmp_path, conflict
+):
+    monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
+    notices = [{"total": usage(140), "last": usage(10)}]
+    if conflict:
+        notices.append({"total": usage(140), "last": _cache_usage(10, 3)})
+    source, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        historical=True,
+        steps={"1": notices},
+        stdout=[usage(100), _cache_usage(10, 4) if conflict else usage(10), usage(70)],
+    )
+    preview = _preview_rollouts(scheduler_paths)
+    (row,) = [r for r in _implementer_rows(preview, source) if r.stage == "correction"]
+    if conflict:
+        assert "codex_rollout_conflict" in row.diagnostics
+        assert not preview.fit_to_publish
+        return
+    assert preview.fit_to_publish
+    assert (row.corrected.total_tokens, row.corrected.cache_read) == (10, None)
+    assert _run_implementer_amount(preview, successor) == 70
+    _publish_rollouts(scheduler_paths, preview)
+    assert _lineage_total(scheduler_paths, successor) == 180
+
+
+@pytest.mark.parametrize("historical", [True, False], ids=["hist", "selected"])
+@pytest.mark.parametrize("order", ["rich-first", "sparse-first", "no-last"])
+@pytest.mark.parametrize("first", [110, 130])
+@pytest.mark.parametrize("turn", [10, 40], ids=["conflict", "complete"])
+def test_f07_turn_last_cannot_hide_local_span(
+    git_repo, scheduler_paths, fake_clis, monkeypatch, tmp_path, historical, order, first, turn
+):
+    monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
+    notices = [{"total": usage(140), "last": last} for last in (_cache_usage(10, 3), usage(10))]
+    if order == "no-last":
+        notices = [{"total": usage(140)}]
+    elif order == "sparse-first":
+        notices.reverse()
+    source, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        historical=historical,
+        steps={"1": [{"total": usage(first), "last": usage(first - 100)}, *notices]},
+        stdout=[usage(100), usage(turn), usage(70)],
+    )
+    preview = _preview_rollouts(scheduler_paths)
+    (row,) = [r for r in _implementer_rows(preview, source) if r.stage == "correction"]
+    if turn == 10:
+        assert "codex_rollout_conflict" in row.diagnostics
+        assert not preview.fit_to_publish
+        return
+    assert preview.fit_to_publish
+    assert row.classification == "known"
+    assert (row.corrected.total_tokens, row.corrected.cache_read) == (40, None)
+    assert _run_implementer_amount(preview, successor) == 70
+    _publish_rollouts(scheduler_paths, preview)
+    stored = _sqlite_implementer_correction(scheduler_paths, source)
+    assert (stored.known_total_tokens, stored.categories["cache_read"].known_total) == (40, None)
+    assert _sqlite_implementer_correction(scheduler_paths, successor).known_total_tokens == 70
+    assert _lineage_total(scheduler_paths, successor) == 210
+
+
+@pytest.mark.parametrize("mode", ["live", "hist", "selected"])
+@pytest.mark.parametrize("order", ["".join(p) for p in permutations("abc")])
+@pytest.mark.parametrize(
+    ("read", "write_count", "compatible"),
+    [(22, None, False), (23, None, True), (60, 45, False), (60, 42, True)],
+    ids=["22", "23", "joint-45", "joint-42"],
+)
+def test_f07_enriched_endpoint_rechecks_conflicting_increments(
+    git_repo,
+    scheduler_paths,
+    fake_clis,
+    monkeypatch,
+    tmp_path,
+    mode,
+    order,
+    read,
+    write_count,
+    compatible,
+):
+    start = _cache_usage(100, 20)
+    end = _cache_usage(180, read)
+    if write_count is None:
+        first, second = _cache_usage(10, 3), usage(50)
+    else:
+        start["cache_write_input_tokens"] = 10
+        end["cache_write_input_tokens"] = write_count
+        first, second = _cache_usage(10, 1), dict(usage(10), cache_write_input_tokens=1)
+    events = {
+        "a": {"total": usage(180), "last": first},
+        "b": {"total": usage(180), "last": second},
+        "c": {"total": end, "last": usage(50)},
+    }
+    notices = [events[key] for key in order]
+    live = mode == "live"
+    *_, failed, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        historical=mode == "hist",
+        totals=[100, 180, 210] if live else None,
+        steps={"0": [{"total": start}], "1" if live else "2": notices},
+        stdout=[start, None, usage(210)] if live else [start, None, None, usage(210)],
+    )
+
+    def stored():
+        return (
+            _sqlite_implementer_correction(scheduler_paths, failed).known_total_tokens,
+            _sqlite_implementer_correction(scheduler_paths, successor).known_total_tokens,
+            _lineage_total(scheduler_paths, successor),
+        )
+
+    def amounts(preview):
+        (row,) = [r for r in _implementer_rows(preview, failed) if r.stage == "correction"]
+        return row.corrected.total_tokens, _run_implementer_amount(preview, successor)
+
+    if live:
+        initial = stored()
+        plain = _preview(scheduler_paths)
+        assert plain.fit_to_publish
+    recovered = _preview_rollouts(scheduler_paths)
+    assert recovered.fit_to_publish
+    _publish_rollouts(scheduler_paths, recovered)
+    if live:
+        expected = (80, 30, 210) if compatible else (None, None, 100)
+        assert initial == expected
+        assert amounts(plain) == expected[:2]
+        assert sum(n for n in _implementer_amounts(plain) if n is not None) == expected[2]
+    expected = (None, 30, 130) if compatible else (None, None, 100)
+    assert amounts(recovered) == expected[:2]
+    assert stored() == expected
+
+
+@pytest.mark.parametrize("historical", [True, False], ids=["hist", "selected"])
+@pytest.mark.parametrize("conflict", [False, True], ids=["no-last", "conflict"])
+@pytest.mark.parametrize("gap", ["foreign", "global"])
+def test_f03_foreign_close_below_floor(
+    git_repo, scheduler_paths, fake_clis, monkeypatch, tmp_path, historical, conflict, gap
+):
+    monkeypatch.setenv("FOREIGN_MODEL", "1")
+    # Put the optional global advance after the foreign close at 130.
+    # Directly after the counterless task it invalidates the 170 baseline.
+    close = 150
+    if gap == "global":
+        monkeypatch.setenv("QUOTA_OPTIONAL", json.dumps([usage(140)]))
+        close = 160
+    notices = (
+        [{"total": usage(close), "last": usage(n)} for n in (10, 20)]
+        if conflict
+        else [{"total": usage(close)}]
+    )
+    source, failed, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        historical=historical,
+        totals=[100, 125, 140, 210],
+        stdout=[usage(100), usage(170), None, usage(210)],
+        steps={"2": notices},
+    )
+    preview = _preview_rollouts(scheduler_paths)
+    assert preview.fit_to_publish
+    _publish_rollouts(scheduler_paths, preview)
+    assert {r.stage: r.corrected.total_tokens for r in _implementer_rows(preview, source)} == {
+        "initial": 100,
+        "correction": 70,
+    }
+    assert _sqlite_implementer_initial(scheduler_paths, source).known_total_tokens == 100
+    assert _sqlite_implementer_correction(scheduler_paths, source).known_total_tokens == 70
+    assert (
+        _run_implementer_amount(preview, failed),
+        _run_implementer_amount(preview, successor),
+        _sqlite_implementer_correction(scheduler_paths, failed).known_total_tokens,
+        _sqlite_implementer_correction(scheduler_paths, successor).known_total_tokens,
+        _lineage_total(scheduler_paths, successor),
+    ) == (None, None, None, None, 170)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("delta", [10, 40])
+def test_f04_live_direct_cache(
+    git_repo, scheduler_paths, fake_clis, monkeypatch, tmp_path, reverse, delta
+):
+    notices = [
+        {"total": _cache_usage(100 + delta, 8), "last": last}
+        for last in (_cache_usage(10, 3), usage(10))
+    ]
+    source, successor = _run_local_steps(
+        git_repo,
+        scheduler_paths,
+        fake_clis,
+        monkeypatch,
+        tmp_path,
+        steps={"1": notices[::-1] if reverse else notices},
+        stdout=[usage(100), None, usage(210)],
+    )
+
+    def stored():
+        row = _sqlite_implementer_correction(scheduler_paths, source)
+        return row.known_total_tokens, row.categories["cache_read"].known_total
+
+    initial = stored()
+    plain = _preview(scheduler_paths)
+    recovered = _preview_rollouts(scheduler_paths)
+    _publish_rollouts(scheduler_paths, recovered)
+    expected = (delta, 3 if delta == 10 else None)
+    results = [initial]
+    for preview in (plain, recovered):
+        (failed,) = [row for row in _implementer_rows(preview, source) if row.stage == "correction"]
+        results.append((failed.corrected.total_tokens, failed.corrected.cache_read))
+        assert _run_implementer_amount(preview, successor) == 110 - delta
+    results.append(stored())
+    assert results == [expected] * 4
+    assert _lineage_total(scheduler_paths, successor) == 210

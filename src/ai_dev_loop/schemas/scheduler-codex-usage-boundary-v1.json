@@ -212,6 +212,17 @@
           ],
           "default": null
         },
+        "local_increment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderNativeUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "base": {
           "$ref": "#/$defs/ProviderNativeUsage"
         },

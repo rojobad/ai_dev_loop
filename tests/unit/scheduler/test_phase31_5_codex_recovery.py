@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from datetime import UTC, datetime, timedelta
+from itertools import permutations
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,7 @@ from ai_dev_loop.scheduler.application.codex_rollout_recovery import (
 )
 from ai_dev_loop.scheduler.application.usage_recalculate import parse_usage_recalculate_request
 from ai_dev_loop.scheduler.domain.codex_usage import (
+    RolloutInterval,
     RolloutPrefix,
     reconcile_complete_turn_amount,
     session_key,
@@ -3083,3 +3085,262 @@ def test_f28_session_last_increment_after_counterless_predecessor(
     assert attempts[2].rollout is not None
     assert attempts[2].rollout.base == _native(170)
     assert attempts[3].endpoint == _native(210)
+
+
+@pytest.mark.parametrize("increments", [(50, 30, 30), (30, 50, 30)])
+@pytest.mark.parametrize("suffix", [False, True])
+def test_f07_later_duplicate_cannot_clear_first_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, increments: tuple[int, ...], suffix: bool
+) -> None:
+    path = local(tmp_path, monkeypatch)
+    write(path, task("a", 100, at=NOW - timedelta(seconds=4)))
+    write(path, task("b", None, at=NOW - timedelta(seconds=2)))
+    records = task("c", None)
+    notices = [_token_count(usage(170), NOW, last=usage(n)) for n in increments]
+    if suffix:
+        notices.append(_token_count(usage(180), NOW, last=usage(10)))
+    write(path, [*records[:-1], *notices, records[-1]])
+    attempts = [
+        _attempt(
+            stdout_turn="a", scope="turn", endpoint=_native(100), already_proven=True, closed=True
+        ),
+        _attempt(
+            attempt_id="a2",
+            previous_attempt_id="a1",
+            causal_order=2,
+            bootstrap=False,
+            stdout_turn="b",
+            scope="turn",
+            endpoint=_native(40),
+            already_proven=True,
+            closed=True,
+        ),
+        _attempt(
+            attempt_id="a3",
+            previous_attempt_id="a2",
+            causal_order=3,
+            bootstrap=False,
+            stdout_turn="c",
+            scope="turn",
+        ),
+    ]
+    recover_codex_attempts(attempts)
+    failed = attempts[-1]
+    assert failed.closed
+    assert failed.endpoint == (_native(10) if suffix else None)
+    assert failed.recovered_end == _native(180 if suffix else 170)
+    assert failed.diagnostic == (
+        "codex_rollout_attribution_gap" if suffix else "codex_counter_discontinuity"
+    )
+
+
+@pytest.mark.parametrize("increments", [(10, 50), (50, 10)])
+def test_f07_check_each_repeated_increment_against_same_span(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, increments: tuple[int, ...]
+) -> None:
+    path = local(tmp_path, monkeypatch)
+    write(path, task("a", 100, at=NOW - timedelta(seconds=3)))
+    records = task("b", None)
+    notices = [_token_count(usage(140), NOW, last=usage(n)) for n in increments]
+    write(path, [*records[:-1], *notices, records[-1]])
+    frozen = codex_rollout.freeze_authenticated_rollout(SID)
+    assert frozen.diagnostic == "codex_rollout_attribution_gap"
+    assert [item.turn_key for item in frozen.tasks] == [session_key("a")]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_f07_live_repeated_increment_after_global_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reverse: bool, conflict: bool
+) -> None:
+    path = local(tmp_path, monkeypatch)
+    write(path, task("a", 100, at=NOW - timedelta(seconds=3)))
+    invocation = {"session_id": SID, "model": "gpt-5.5"}
+    codex_rollout.anchor(invocation)
+    start = NOW - timedelta(seconds=1)
+    invocation["usage_window_start"] = start.isoformat()
+    records = task("b", None)
+    increments = [_cache_usage(10, 3), usage(50 if conflict else 10)]
+    if reverse:
+        increments.reverse()
+    notices = [_token_count(_cache_usage(180, 23), NOW, last=last) for last in increments]
+    write(path, [_token_count(usage(130), NOW), *records[:-1], *notices, records[-1]])
+    result = codex_rollout.capture(invocation, SID, start=start, stop=NOW, turn="b")
+    interval = RolloutInterval.model_validate(result["usage_rollout"])
+    assert interval.count == 1
+    assert interval.endpoint_closed and not interval.complete
+    assert interval.end == _native(180, cached=23)
+    # An unmeasured gap retains only the closed endpoint for the next attempt.
+    assert interval.base == (interval.end if conflict else _native(170, cached=20))
+
+
+@pytest.mark.parametrize("order", ["".join(p) for p in permutations("abc")])
+@pytest.mark.parametrize("cache", [22, 23])
+def test_f07_enriched_endpoint_rechecks_conflicting_increments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: str, cache: int
+) -> None:
+    path = local(tmp_path, monkeypatch)
+    at = NOW - timedelta(seconds=3)
+    prior = task("a", None, at=at)
+    write(path, [*prior[:-1], _token_count(_cache_usage(100, 20), at), prior[-1]])
+    invocation = {"session_id": SID, "model": "gpt-5.5"}
+    codex_rollout.anchor(invocation)
+    start = NOW - timedelta(seconds=1)
+    invocation["usage_window_start"] = start.isoformat()
+    records = task("b", None)
+    notices = {
+        "a": _token_count(usage(180), NOW, last=_cache_usage(10, 3)),
+        "b": _token_count(usage(180), NOW, last=usage(50)),
+        "c": _token_count(_cache_usage(180, cache), NOW, last=usage(50)),
+    }
+    write(path, [*records[:-1], *(notices[key] for key in order), records[-1]])
+    result = codex_rollout.capture(invocation, SID, start=start, stop=NOW, turn="b")
+    frozen = codex_rollout.freeze_authenticated_rollout(SID)
+    if cache == 22:
+        assert (result.get("usage_rollout_error"), frozen.diagnostic) == (
+            "codex_rollout_attribution_gap",
+            "codex_rollout_attribution_gap",
+        )
+        assert "usage_rollout" not in result
+        assert [item.turn_key for item in frozen.tasks] == [session_key("a")]
+        return
+    interval = RolloutInterval.model_validate(result["usage_rollout"])
+    assert interval.complete and interval.count == 1
+    assert interval.base == _native(100, cached=20)
+    assert frozen.diagnostic is None
+    _, recovered = frozen.tasks
+    assert interval.end == recovered.end == _native(180, cached=23)
+    assert recovered.first_last_conflict and recovered.last_local is None
+
+
+@pytest.mark.parametrize(
+    ("increment", "span", "valid"),
+    [
+        ((3, 2, 4), (2, 2, 4), False),
+        ((3, 2, 4), (3, 1, 4), False),
+        ((3, 2, 4), (3, 2, 3), False),
+        ((3, None, 4), (74, 2, 4), False),
+        ((None, 2, 4), (3, 73, 4), False),
+        ((3, 2, 4), (38, 38, 4), False),
+        ((3, 2, 4), (3, 2, 75), False),
+        ((3, 2, 4), (38, 37, 74), True),
+        ((3, None, 4), (73, 7, 4), True),
+        ((None, 2, 4), (8, 72, 4), True),
+    ],
+)
+def test_f07_late_categories_after_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, increment, span, valid
+) -> None:
+    def categories(read, write_count, reasoning):
+        return dict(
+            cached_input_tokens=read,
+            cache_write_input_tokens=write_count,
+            reasoning_output_tokens=reasoning,
+        )
+
+    path = local(tmp_path, monkeypatch)
+    at = NOW - timedelta(seconds=3)
+    prior = task("a", None, at=at)
+    origin = {**usage(100), **categories(0, 0, 0)}
+    write(path, [*prior[:-1], _token_count(origin, at), prior[-1]])
+    records = task("b", None)
+    end = dict(input_tokens=180, output_tokens=80)
+    # The detailed increment arrives after two conflicting notices. The
+    # final notice supplies only the endpoint categories for the 80/80 span.
+    notices = [
+        _token_count(end, NOW, last=usage(10)),
+        _token_count(end, NOW, last=usage(50)),
+        _token_count(
+            end, NOW, last=dict(input_tokens=10, output_tokens=10, **categories(*increment))
+        ),
+        _token_count({**end, **categories(*span)}, NOW),
+    ]
+    write(path, [*records[:-1], *notices, records[-1]])
+    frozen = codex_rollout.freeze_authenticated_rollout(SID)
+    assert frozen.diagnostic == (None if valid else "codex_rollout_attribution_gap")
+    assert len(frozen.tasks) == (2 if valid else 1)
+    if valid:
+        assert frozen.tasks[-1].first_last_conflict
+        assert frozen.tasks[-1].last_local is None
+
+
+@pytest.mark.parametrize("order", ["".join(p) for p in permutations("abc")])
+@pytest.mark.parametrize("writes", [42, 45])
+def test_f07_joint_cache_constraints(tmp_path, monkeypatch, order, writes):
+    path = local(tmp_path, monkeypatch)
+    at = NOW - timedelta(seconds=3)
+    prior = task("a", None, at=at)
+    origin = dict(_cache_usage(100, 20), cache_write_input_tokens=10)
+    write(path, [*prior[:-1], _token_count(origin, at), prior[-1]])
+    invocation = {"session_id": SID, "model": "gpt-5.5"}
+    codex_rollout.anchor(invocation)
+    start = NOW - timedelta(seconds=1)
+    invocation["usage_window_start"] = start.isoformat()
+    records = task("b", None)
+    end = dict(_cache_usage(180, 60), cache_write_input_tokens=writes)
+    notices = {
+        "a": _token_count(usage(180), NOW, last=_cache_usage(10, 1)),
+        "b": _token_count(usage(180), NOW, last=dict(usage(10), cache_write_input_tokens=1)),
+        "c": _token_count(end, NOW, last=usage(50)),
+    }
+    write(path, [*records[:-1], *(notices[key] for key in order), records[-1]])
+    captured = codex_rollout.capture(invocation, SID, start=start, stop=NOW, turn="b")
+    frozen = codex_rollout.freeze_authenticated_rollout(SID)
+    # The sparse pair needs eight inputs outside cache. The span has eight or five.
+    if writes == 45:
+        assert (captured.get("usage_rollout_error"), frozen.diagnostic) == (
+            "codex_rollout_attribution_gap",
+        ) * 2
+        assert "usage_rollout" not in captured
+        assert [t.turn_key for t in frozen.tasks] == [session_key("a")]
+    else:
+        interval = RolloutInterval.model_validate(captured["usage_rollout"])
+        assert interval.complete and interval.count == 1
+        assert frozen.diagnostic is None
+        _, recovered = frozen.tasks
+        assert interval.end == recovered.end == ProviderNativeUsage.model_validate(end)
+        assert recovered.first_last_conflict and recovered.last_local is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_f04_direct_increment_preserves_original_endpoints(tmp_path, monkeypatch, reverse):
+    path = local(tmp_path, monkeypatch)
+    write(path, task("a", 100, at=NOW - timedelta(seconds=3)))
+    invocation = {"session_id": SID, "model": "gpt-5.5"}
+    codex_rollout.anchor(invocation)
+    start = NOW - timedelta(seconds=1)
+    invocation["usage_window_start"] = start.isoformat()
+    records = task("b", None)
+    notices = [_token_count(usage(110), NOW, last=v) for v in (_cache_usage(10, 3), usage(10))]
+    write(path, [*records[:-1], *(reversed(notices) if reverse else notices), records[-1]])
+    result = codex_rollout.capture(invocation, SID, start=start, stop=NOW, turn="b")
+    interval = RolloutInterval.model_validate(result["usage_rollout"])
+    assert interval.base == _native(100)
+    assert interval.end == _native(110)
+    assert interval.local_increment == _native(10, cached=3)
+    raw = interval.model_dump()
+    with pytest.raises(ValueError):
+        RolloutInterval.model_validate({**raw, "local_increment": _cache_usage(9, 3)})
+    # Even without a category at the origin, the increment must fit the end.
+    with pytest.raises(ValueError):
+        RolloutInterval.model_validate({**raw, "end": _cache_usage(110, 2)})
+    del raw["local_increment"]
+    assert RolloutInterval.model_validate(raw).model_dump() == raw
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_f07_merged_cache_must_fit_existing_span(tmp_path, monkeypatch, reverse):
+    path = local(tmp_path, monkeypatch)
+    at = NOW - timedelta(seconds=3)
+    prior = task("a", None, at=at)
+    origin = dict(_cache_usage(100, 20), cache_write_input_tokens=10)
+    write(path, [*prior[:-1], _token_count(origin, at), prior[-1]])
+    records = task("b", None)
+    end = dict(_cache_usage(180, 60), cache_write_input_tokens=45)
+    increments = [_cache_usage(10, 1), dict(usage(10), cache_write_input_tokens=1)]
+    if reverse:
+        increments.reverse()
+    write(path, [*records[:-1], *(_token_count(end, NOW, last=v) for v in increments), records[-1]])
+    frozen = codex_rollout.freeze_authenticated_rollout(SID)
+    assert frozen.diagnostic == "codex_rollout_attribution_gap"
+    assert [t.turn_key for t in frozen.tasks] == [session_key("a")]

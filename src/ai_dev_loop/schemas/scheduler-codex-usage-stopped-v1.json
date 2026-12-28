@@ -167,6 +167,17 @@
           ],
           "default": null
         },
+        "local_increment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderNativeUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "prefix": {
           "$ref": "#/$defs/RolloutPrefix"
         },

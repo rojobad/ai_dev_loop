@@ -51,6 +51,9 @@ class RecoveryAttempt:
     stdout_ambiguous: bool = False
     launch_prefix: RolloutPrefix | None = None
     scope: str | None = None
+    failed: bool = False
+    rollback_floor: ProviderNativeUsage | None = None
+    local_increment: ProviderNativeUsage | None = None
 
 
 @dataclass
@@ -404,15 +407,12 @@ def _reconcile_proven(
                     return
                 gap = _surrounding_gap(item, current, chain, tasks, matched)
                 partial = gap or current.global_gap
-                demonstrated = _turn_rollout_amount(
-                    item,
-                    current,
-                    base=current.base,
-                    gap=partial,
-                )
-                if demonstrated is None:
-                    return
                 try:
+                    demonstrated = _turn_rollout_amount(
+                        item, current, base=current.base, gap=partial
+                    )
+                    if demonstrated is None:
+                        return
                     item.endpoint = (
                         reconcile_complete_turn_amount(item.endpoint, demonstrated)
                         if partial
@@ -445,6 +445,21 @@ def _reconcile_proven(
         item.diagnostic = item.diagnostic or "codex_rollout_attribution_gap"
 
 
+def _increments_fit(task: RecoveredTask, base: ProviderNativeUsage | None) -> bool:
+    """Recheck the first and final increments against a reconstructed origin."""
+    if task.first_last_conflict:
+        return False
+    if base is None:
+        return True
+    try:
+        for end, last in ((task.first_local, task.first_last), (task.end, task.last_local)):
+            if end is not None and last is not None and (last.input_tokens or last.output_tokens):
+                difference(difference(end, base), last)
+    except ValueError:
+        return False
+    return True
+
+
 def _apply_match(
     item: RecoveryAttempt,
     task: RecoveredTask,
@@ -469,31 +484,6 @@ def _apply_match(
         elif not item.already_proven:
             item.diagnostic = frozen.diagnostic or "codex_rollout_unverified"
         return
-    demonstrated = _demonstrated_local_increment(task)
-    if task.global_gap and demonstrated is None:
-        if task.closed and task.end is not None:
-            _preserve_closed_endpoint(
-                item,
-                task,
-                frozen,
-                diagnostic="codex_rollout_global_gap",
-            )
-            return
-        if not item.already_proven:
-            item.diagnostic = "codex_rollout_global_gap"
-            return
-    if foreign and not local_proof and not item.already_proven:
-        if task.closed and task.end is not None:
-            _preserve_closed_endpoint(
-                item,
-                task,
-                frozen,
-                diagnostic="codex_rollout_attribution_gap",
-            )
-            return
-        if not item.already_proven:
-            item.diagnostic = "codex_rollout_attribution_gap"
-            return
     endpoint = task.end
     if item.endpoint is not None and item.scope != "turn":
         try:
@@ -516,15 +506,18 @@ def _apply_match(
         if unmatched_predecessor or (not item.bootstrap and previous_task is None)
         else (task.base if task.base is not None else (_zero() if item.bootstrap else None))
     )
-    reconciled = None
-    if previous_item is not None and _stdout_baseline_ready(
-        previous_item, foreign=foreign, task=task
+    # A gap can prevent whole-task subtraction without erasing the
+    # authenticated amount already credited before this task.
+    predecessor_total = None
+    if (
+        previous_item is not None
+        and _attempt_complete(previous_item)
+        and (item.scope == "turn" or previous_item.scope != "turn")
     ):
-        reconciled = _session_cumulative_through(previous_item, chain)
-        if item.scope != "turn" and previous_item.scope == "turn":
-            reconciled = None
-    reconstructed_incompatible = reconciled is not None and not _compatible_session_baseline(
-        reconciled, task.end
+        predecessor_total = _session_cumulative_through(previous_item, chain)
+    reconciled = None if foreign or task.global_gap or task.trailing_gap else predecessor_total
+    reconstructed_incompatible = predecessor_total is not None and not _compatible_session_baseline(
+        predecessor_total, task.end
     )
     if (
         reconciled is not None
@@ -539,19 +532,59 @@ def _apply_match(
         or reconstructed_incompatible
         or unmatched_predecessor
     )
-    if reconstructed_incompatible and not local_proof:
+    # A close below the reconstructed predecessor cannot start the next
+    # subtraction. Keep that floor until a local checkpoint clears it.
+    floor = previous_item.rollback_floor if previous_item is not None else None
+    if reconstructed_incompatible or (
+        predecessor_total is not None
+        and task.first_local is not None
+        and not _compatible_session_baseline(predecessor_total, task.first_local)
+    ):
+        floor = predecessor_total
+    elif (
+        base is not None
+        and task.first_local is not None
+        and not _compatible_session_baseline(base, task.first_local)
+    ):
+        floor = base
+    first_local = task.first_local
+    count = task.count
+    if floor is not None:
         if item.already_proven and item.scope == "turn":
             return
-        if task.closed and task.end is not None:
-            _preserve_closed_endpoint(
-                item,
-                task,
-                frozen,
-                diagnostic="codex_counter_discontinuity",
-            )
+        if not _compatible_session_baseline(floor, endpoint):
+            item.rollback_floor = floor
+            item.closed = False
+            item.diagnostic = "codex_counter_discontinuity"
             return
-        item.diagnostic = "codex_counter_discontinuity"
-        return
+        # Only differences entirely beyond the rollback are independent.
+        # Never infer the missing part of the crossing increment.
+        count = 0
+        for checkpoint in reversed(task.checkpoints):
+            if not _compatible_session_baseline(floor, checkpoint):
+                break
+            first_local = checkpoint
+            count += 1
+        if count < 2:
+            if task.closed:
+                _preserve_closed_endpoint(
+                    item, task, frozen, diagnostic="codex_counter_discontinuity"
+                )
+            else:
+                item.diagnostic = "codex_counter_discontinuity"
+            return
+        base = first_local
+        untrusted_predecessor = True
+    # Even an unattributed gap close can authorize a successor subtraction.
+    # Admit it only after the same rollback check as a measured interval.
+    if not local_proof and (task.global_gap or (foreign and not item.already_proven)):
+        gap = "codex_rollout_global_gap" if task.global_gap else "codex_rollout_attribution_gap"
+        if task.closed:
+            _preserve_closed_endpoint(item, task, frozen, diagnostic=gap)
+            return
+        if not item.already_proven:
+            item.diagnostic = gap
+            return
     if untrusted_predecessor and not local_proof:
         if item.already_proven and item.scope == "turn":
             return
@@ -566,37 +599,19 @@ def _apply_match(
         if not item.already_proven:
             item.diagnostic = "codex_rollout_attribution_gap"
             return
-    first_last = task.first_last or (task.last_local if task.count == 1 else None)
-    first_span_ok = True
-    disputed_first_last = False
-    if (
-        first_last is not None
-        and task.first_local is not None
-        and base is not None
-        and (first_last.input_tokens or first_last.output_tokens)
+    suffix_only = floor is not None
+    if not suffix_only and (
+        not _increments_fit(task, base)
+        or (
+            predecessor_total is not None
+            and reconciled is None
+            and not _increments_fit(task, predecessor_total)
+        )
     ):
-        try:
-            first_span = difference(task.first_local, base)
-            difference(first_span, first_last)
-        except ValueError:
-            first_span_ok = False
-    if (
-        task.last_local is not None
-        and task.end is not None
-        and base is not None
-        and (task.last_local.input_tokens or task.last_local.output_tokens)
-        and first_span_ok
-    ):
-        try:
-            reconstructed = difference(task.end, base)
-            difference(reconstructed, task.last_local)
-        except ValueError:
-            first_span_ok = False
-    if not first_span_ok:
-        if task.count > 1 and task.first_local is not None and _has_local_proof(task):
+        if task.count > 1 and task.first_local is not None and local_proof:
             base = task.first_local
             untrusted_predecessor = True
-            disputed_first_last = True
+            suffix_only = True
         elif item.already_proven and item.scope == "turn":
             return
         elif task.closed and task.end is not None:
@@ -612,14 +627,12 @@ def _apply_match(
             item.endpoint = None
             item.recovered = False
             return
-    if disputed_first_last:
-        pass
-    elif (foreign or task.global_gap or untrusted_predecessor) and local_proof:
+    if not suffix_only and (foreign or task.global_gap or untrusted_predecessor) and local_proof:
         try:
             if foreign and task.count > 1 and task.first_local is not None:
-                # Proven stdout keeps the in-task span. Missing stdout may
-                # keep an authenticated first last-usage after the foreign task.
-                if task.local_base is not None and not item.already_proven:
+                # A failed attempt's matching session stdout confirms the
+                # endpoint, not a contribution for its first local increment.
+                if task.local_base is not None and (not item.already_proven or item.failed):
                     base = task.local_base
                 else:
                     base = task.first_local
@@ -639,27 +652,28 @@ def _apply_match(
             item.diagnostic = "codex_rollout_attribution_gap"
         return
     try:
-        demonstrated = (
-            difference(task.end, base)
-            if disputed_first_last and task.end is not None
-            else (
-                _turn_rollout_amount(
-                    item,
-                    task,
-                    base=base,
-                    gap=foreign or task.global_gap or untrusted_predecessor,
-                )
-                if item.scope == "turn"
-                else (
-                    _demonstrated_local_increment(task)
-                    if untrusted_predecessor
-                    else difference(endpoint, base)
-                )
+        if item.scope == "turn":
+            demonstrated = _turn_rollout_amount(
+                item,
+                task,
+                base=base,
+                gap=foreign or task.global_gap or untrusted_predecessor,
+                suffix_only=suffix_only,
             )
-        )
-        if demonstrated is None:
-            raise ValueError("missing turn amount")
+        elif suffix_only:
+            demonstrated = difference(task.end, base)
+        elif untrusted_predecessor:
+            demonstrated = _demonstrated_local_increment(task)
+        else:
+            demonstrated = difference(endpoint, base)
     except ValueError:
+        if item.scope == "turn" and not suffix_only:
+            item.diagnostic = "codex_rollout_conflict"
+            item.endpoint = None
+        else:
+            item.diagnostic = "codex_rollout_attribution_gap"
+        return
+    if demonstrated is None:
         item.diagnostic = "codex_rollout_attribution_gap"
         return
     if item.already_proven and item.scope == "turn" and item.endpoint is not None:
@@ -689,8 +703,8 @@ def _apply_match(
             prior=task.prior,
             start=task.start,
             stop=task.stop or task.measured_at or item.completed_at or task.start,
-            count=task.count,
-            first_local=task.first_local if task.count > 1 else None,
+            count=count,
+            first_local=first_local if count > 1 else None,
             base=base,
             end=task.end if item.scope == "turn" else endpoint,
             complete=complete,
@@ -707,6 +721,8 @@ def _apply_match(
     except ValueError:
         item.diagnostic = "codex_rollout_unverified"
         return
+    if item.scope != "turn":
+        item.local_increment = _matching_increment(task, demonstrated)
     item.rollout = interval
     item.recovered_end = interval.end
     coverage_gap = foreign or task.global_gap or untrusted_predecessor
@@ -739,13 +755,14 @@ def _apply_match(
 def _demonstrated_local_increment(task: RecoveredTask) -> ProviderNativeUsage | None:
     if task.end is None or task.count <= 0:
         return None
+    if task.count == 1 and task.last_local is not None:
+        # Direct evidence can include categories absent from both endpoints.
+        return task.last_local
     if task.local_base is not None:
         try:
             return difference(task.end, task.local_base)
         except ValueError:
             return None
-    if task.count == 1 and task.last_local is not None:
-        return task.last_local
     if task.count > 1 and task.first_local is not None:
         try:
             return difference(task.end, task.first_local)
@@ -759,42 +776,62 @@ def _has_local_proof(task: RecoveredTask) -> bool:
     return increment is not None
 
 
+def _matching_increment(
+    task: RecoveredTask, amount: ProviderNativeUsage
+) -> ProviderNativeUsage | None:
+    """Match validated input/output counts, independently of optional categories."""
+    last = task.last_local
+    if (
+        last is not None
+        and last.input_tokens == amount.input_tokens
+        and last.output_tokens == amount.output_tokens
+    ):
+        return last
+    return None
+
+
 def _turn_rollout_amount(
     item: RecoveryAttempt,
     task: RecoveredTask,
     *,
     base: ProviderNativeUsage | None = None,
     gap: bool = False,
+    suffix_only: bool = False,
 ) -> ProviderNativeUsage | None:
     if task.end is None:
         return None
-    demonstrated = _demonstrated_local_increment(task)
-    if gap or task.global_gap:
-        return demonstrated
     chosen = base if base is not None else task.base
     if chosen is None and item.bootstrap:
         chosen = _zero()
-    if chosen is not None:
+    amount: ProviderNativeUsage | None
+    if suffix_only:
+        # Only the previously validated suffix can establish this amount.
+        assert base is not None
+        amount = difference(task.end, base)
+    elif gap or task.global_gap or chosen is None:
+        amount = _demonstrated_local_increment(task)
+    else:
         try:
-            whole = difference(task.end, chosen)
+            amount = difference(task.end, chosen)
         except ValueError:
-            return demonstrated
-        if (
-            task.last_local is not None
-            and item.already_proven
-            and item.endpoint is not None
-            and task.last_local == item.endpoint
-            and task.last_local != whole
-        ):
-            # Turn stdout and last usage agree; do not replace them with a
-            # session jump that includes unmeasured consumption.
-            return task.last_local
-        return whole
-    if task.count == 1 and task.last_local is not None:
-        return task.last_local
-    if demonstrated is not None:
-        return demonstrated
-    return None
+            amount = _demonstrated_local_increment(task)
+        else:
+            if (
+                item.already_proven
+                and item.endpoint is not None
+                and _matching_increment(task, amount) is None
+                and _matching_increment(task, item.endpoint) is not None
+            ):
+                # The session jump may include other work, but the turn must
+                # cover every locally proven token, including earlier increments.
+                local = _demonstrated_local_increment(task)
+                if local is not None:
+                    amount = reconcile_complete_turn_amount(item.endpoint, local)
+    if amount is None:
+        return None
+    # A final increment can supply categories only for the exact span it proves.
+    direct = _matching_increment(task, amount)
+    return merge_snapshot(amount, direct) if direct is not None else amount
 
 
 def _foreign_before(current: RecoveredTask, tasks: list[RecoveredTask]) -> bool:
@@ -867,20 +904,6 @@ def _previous_attempt(
     return next((other for other in chain if other.attempt_id == item.previous_attempt_id), None)
 
 
-def _stdout_baseline_ready(
-    previous: RecoveryAttempt | None, *, foreign: bool, task: RecoveredTask
-) -> bool:
-    if previous is None or foreign or task.global_gap or task.trailing_gap:
-        return False
-    return bool(
-        previous.closed
-        and previous.endpoint is not None
-        and previous.diagnostic is None
-        and previous.identity_ok
-        and previous.evidence_ok
-    )
-
-
 def _preserve_closed_endpoint(
     item: RecoveryAttempt,
     task: RecoveredTask,
@@ -900,7 +923,12 @@ def _preserve_closed_endpoint(
     if end is None:
         return
     item.endpoint = end
-    base = task.base if task.base is not None else (_zero() if item.bootstrap else None)
+    # A discontinuity preserves only the close. The original parser base
+    # and earlier checkpoints cannot substantiate any part of this interval.
+    endpoint_only = diagnostic == "codex_counter_discontinuity"
+    base = end if endpoint_only else task.base
+    if base is None and item.bootstrap:
+        base = _zero()
     if base is None:
         return
     try:
@@ -911,8 +939,8 @@ def _preserve_closed_endpoint(
             prior=task.prior,
             start=task.start,
             stop=task.stop or task.measured_at or item.completed_at or task.start,
-            count=task.count,
-            first_local=task.first_local if task.count > 1 else None,
+            count=1 if endpoint_only else task.count,
+            first_local=task.first_local if not endpoint_only and task.count > 1 else None,
             base=base,
             end=end,
             complete=False,
