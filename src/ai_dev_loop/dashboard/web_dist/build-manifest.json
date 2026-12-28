@@ -25,14 +25,14 @@
     "dashboard-web/src/dashboard/tokenCharts.ts": "c65c3f5f362240f18182362d7d57d40668952310ef8f625e405ca4c2279a31d0",
     "dashboard-web/src/dashboard/types.ts": "3824c28c5c9e6d432bf95826d4cbdb7019f93c3e16c32a3f4fc2dd9700716f57",
     "dashboard-web/src/main.tsx": "789172e299060b2876fd614c5327c9e8dfc64bbac1871066232b88e20c7c7e3a",
-    "dashboard-web/src/styles.css": "34a341aaa5fdb4ee2d393f0dbb7dadf0734337bffab1a06725aeda3ce594837d",
+    "dashboard-web/src/styles.css": "e73f59450b7a823061175d9e50ccaed28317638982f12267c560c2f656afc0fa",
     "dashboard-web/tsconfig.json": "6d00d89c7b11aedea1e8861b32024f3202a95ffda62e506e5ea9c00b22b35891",
     "dashboard-web/vite.config.ts": "aa460188ccaf49a342a7c3661cc08b63b7acbef596adb2625dfce7b3b75d4afb"
   },
   "outputs": {
     "assets/dashboard.css": {
-      "sha256": "cc25a73c0765f889166c44ad86039e1cb481c205c8e22035ecdd13f019d6df49",
-      "size": 13305
+      "sha256": "959aba2619bb3e3ff81910163db1fe217f497eeb65d7a92b04095239f73cc913",
+      "size": 13317
     },
     "assets/dashboard.js": {
       "sha256": "111bf6468b8789287a45117988fabfb26d180e1e6cae71a36c12f41e55423a13",
