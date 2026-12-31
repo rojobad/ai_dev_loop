@@ -74,6 +74,267 @@ $XDG_STATE_HOME/ai_dev_loop/
   preparación de `--check` usan solo los `observation_ids` del hecho y fallan
   si falta una fila exigida, no pertenece a ese hecho o su contador no
   coincide. Esa comprobación no repara filas ni abre artefactos.
+- `scheduler usage-recalculate --all --check` lee el ledger y los artefactos
+  protegidos sin migrar ni escribir. No crea tablas de trabajo, no cambia
+  `user_version` y no altera hechos, observaciones ni revisiones. El recibo
+  explica por intento la clasificación, la cifra original, el acumulado
+  observado, la corregida conocida, las exclusiones, los diagnósticos y
+  la evidencia que falta. `--include-codex-rollouts` añade la lectura
+  confinada de las sesiones autenticadas y separa el incremento ya
+  probado del recuperado. Sin esa opción no abre esos árboles. El original histórico no se colapsa al último
+  extremo observado cuando el alcance corregido no se puede acreditar.
+  Autentica el digest, el objeto de estado y la identidad del
+  checkpoint del run antes de atribuir proyecto o secuencia, y comprueba
+  bindings, fences y digest de envelope o ledger de los hechos
+  comprometidos y de cada observación, incluidas las de reconciliación,
+  también en esquema 22. El publisher del hecho debe coincidir con la
+  procedencia, el origen de importación y la observación seleccionada.
+  El despacho lógico y la procedencia de origen de esa observación,
+  Cursor o Codex, deben coincidir con las columnas SQLite y con la
+  pareja autorizada de ruta y digest del hecho.
+  El original histórico suma las observaciones almacenadas aunque el
+  alcance reconstruido sea de sesión. Un terminal autenticado compatible
+  prevalece sobre un prefijo de evento; un conflicto Cursor conserva los
+  aportes de evento independientes ya verificados. Si falta el envelope
+  de finalización, se reconstruye el journal fijado por la intención de
+  reconciliación. Los diagnósticos autenticados de conflicto o
+  invalidación se aplican antes de una publicación posterior. Un journal
+  de origen ausente conserva un Cursor ya verificado; bytes alterados
+  del journal o de la observación fijada entran en conflicto aunque
+  falten los hechos. La ausencia de metadata o de la observación
+  directa no omite el journal presente. Un journal ausente en un
+  publisher de reconciliación no omite la metadata fijada por la
+  observación del publisher. Un exceso de tamaño de esa evidencia
+  presente deja el inventario incompleto. Un mapping `cursor_events` presente vacío o `null`
+  que contradice offsets no vacíos entra en conflicto; la omisión
+  histórica sigue admitida. Un total acumulado válido prevalece sobre
+  un prefijo de evento aunque la captura esté incompleta. Una
+  obligación pendiente de reconciliación conserva el original de la
+  observación directa retenida. Metadata de diagnóstico fijada y
+  alterada entra en conflicto. Si solo falta la revisión posterior,
+  permanece el prefijo anterior verificado únicamente cuando esa
+  observación coincide con el digest de su publicación autorizada.
+  Una primera observación fijada alterada entra en conflicto. Si la
+  revisión posterior está autenticada y falta la prueba anterior, se
+  conserva el aporte posterior sin usar bytes anteriores no
+  verificados. Los archivos de observación se inspeccionan contenidos,
+  sin symlink, como archivo regular, con permisos de usuario y el
+  límite de 32 KiB, también si falta la metadata o el journal de
+  origen. Un hold de preparación o una interrupción previa al envío
+  autenticados quedan `not_applicable`. El journal se autentica
+  contenido, sin seguir un symlink y dentro del límite de lectura.
+  Un error de
+  permiso o de E/S al localizar el journal deja el inventario
+  incompleto. Un ledger anterior a 21 se inventaría sin crear las
+  tablas de estadísticas. El prerrequisito es una base ya
+  checkpointed: si `engine.sqlite3-wal` existe y no está vacío, la
+  consulta se detiene sin abrir el ledger ni crear `-shm`. La URI
+  inmutable escapa la ruta absoluta del archivo para que `#`, `?` o
+  `%` literales no cambien el destino. El guardia WAL y la conexión
+  resuelven el mismo archivo físico, también cuando `engine.sqlite3`
+  es un enlace. Un WAL pendiente no se ignora, aunque el sidecar ya
+  exista. Un error técnico posterior, incluido un publisher oversized
+  o un journal que supera el límite, deja el inventario incompleto.
+  La publicación de una revisión nueva queda fuera de esta consulta.
+- El esquema 24 añade versiones inmutables de publicación histórica,
+  ítems por intento, la selección activa, trabajos de recálculo y
+  recibos. Esas filas guardan ids, revisiones, contadores y códigos de
+  diagnóstico. No guardan prompts, parches, ids de sesión ni texto
+  fuente. Un trabajo candidato no alimenta las lecturas públicas.
+  `--apply`, `--resume` y `--revert` escriben esas tablas después de
+  una admisión de solo lectura. `--check` y un pedido administrativo
+  rechazado no migran ni escriben. Las consultas públicas de uso,
+  inspect y Dashboard autentican la selección activa contra el recibo
+  durable de publicación o reversión, el digest de pertenencia, la
+  atribución de cada ítem del alcance y los contadores publicados
+  dentro del mismo snapshot SQLite, y fallan cerrado si esa evidencia
+  falta o cambió. Un puntero histórico solo es válido en la generación
+  inicial o tras un recibo de reversión coincidente.
+  La propuesta y la activación exigen que una fila de identidad
+  existente coincida con la sesión reconstruida; si no hay fila, la
+  reconstrucción histórica sigue siendo válida. Un conflicto de
+  fuente queda en el trabajo y entra en la huella de `--check`, así
+  que restaurar la fuente no reautoriza la propuesta anterior. Un
+  apply con límites distintos de un trabajo interrumpido no lo
+  marca en conflicto. El recibo durable se autentica por el esquema
+  v1 completo; un recibo de publicación exige el trabajo completado.
+  En el esquema 24 la aprobación y la revalidación transaccional
+  atan los contadores nativos y normalizados efectivos, incluido el
+  razonamiento opcional, y el digest de cada observación autenticada.
+  El trabajo posterior al corte publicado permanece visible y
+  separado.
+- El esquema 23 registra en `scheduler_codex_usage_legacy` los intentos de
+  Codex anteriores a la migración, sin modificar hechos ni observaciones v1.
+  La migración recoge las identidades completas disponibles en el estado
+  del scheduler y guarda sus huellas opacas en `scheduler_codex_usage_identities`.
+  En intentos nuevos la huella autenticada se guarda en la transacción del
+  scheduler antes de escribir los contadores. Si esa escritura queda pendiente,
+  la huella sigue impidiendo contar otra vez la sesión desde cero. Su único uso
+  es descartar orígenes nuevos. La autoridad para vincular y reanudar sesiones
+  permanece en el scheduler.
+  En la ingesta de los nuevos, `scheduler_codex_usage_boundaries` vincula el
+  límite nativo a la clave opaca de sesión, rol, intento, despacho, fence,
+  ordinal y huellas de la evidencia autenticada. La clave identifica la
+  sesión entre roles y runs. Cada lectura moderna comprueba el fence y el
+  vínculo de cada observación con el hecho y el límite seleccionados.
+  La cadena sigue el orden de lanzamiento del ledger por rol y los
+  sucesores de recuperación.
+  `scheduler_codex_usage_revisions` conserva las contribuciones inmutables de
+  `codex-delta-v1`. `scheduler_codex_usage_active` selecciona una por intento.
+  El cierre tardío y los cambios de selección dependientes se publican en la
+  misma transacción. La reconciliación de una escritura fallida solo repite
+  trabajo estadístico. Si el backfill recupera primero un hecho nuevo,
+  instala su límite y las contribuciones dependientes antes de confirmarlo.
+  Los intentos anteriores a la activación conservan la lectura histórica.
+- Solo un inicio nuevo autenticado permite partir de cero. Los eventos
+  `turn.completed` del formato actual de Codex contienen acumulados de sesión.
+  Se usa el último límite verificado, sin sumar sus instantáneas previas.
+  Un formato que declara explícitamente `usage_scope=turn` comunica importes
+  independientes. Un cambio de formato, sesión ajena o descenso incompatible
+  deja un diagnóstico. Si falta un cierre, el siguiente límite cierto permite
+  medir desde ahí sin cargar al nuevo intento el consumo del hueco.
+- Al preparar una reanudación de Codex, la invocación protegida puede fijar
+  tamaño y SHA-256 del prefijo de la sesión exacta. El runner o la liquidación
+  de un worker detenido verifica la extensión y una única tarea dentro de
+  la ventana. La lectura bajo `CODEX_HOME/sessions` (por defecto
+  `~/.codex/sessions`) exige raíz privada y archivos regulares sin enlaces.
+  Cada lectura está limitada a 2 segundos, 20.000 entradas de directorio,
+  64 MiB y 100.000 registros de hasta 4 MiB. El límite en SQLite conserva
+  hashes, ventana y contadores. La captura estadística omite transcripciones.
+  `task_complete` cierra la tarea incluso si falló. Un tramo medido sin
+  cierre aporta solo el mínimo probado. Sin sesión autenticada, como en un
+  bootstrap perdido antes de publicar su identidad, el uso queda desconocido.
+  Las notificaciones repetidas del mismo extremo, globales o dentro de la
+  tarea, conservan las categorías opcionales compatibles. En una sesión
+  nueva, un aviso de cuota a cero anterior a la primera tarea se compara
+  con el origen autenticado y no impide medir esa tarea. Un aumento
+  global real sigue fuera del aporte. Los datos de
+  caché y razonamiento de stdout pueden completar el mismo extremo del
+  rollout. Cada incremento por categoría requiere prueba en ambos extremos.
+  Si la tarea reanudada carece de contador local, el límite opcional
+  `fallback_base` conserva la lectura previa a esa tarea. Para usar stdout
+  de sesión, esa lectura debe coincidir con el límite anterior del scheduler.
+  La invocación fija el extremo del prefijo antes del despacho. Así conserva
+  la prueba de actividad ajena incluso si el sufijo queda truncado o stdout
+  contiene varios inicios de turno. Durante la ejecución, los registros
+  completos y estables también pueden demostrar actividad ajena. El hash
+  cubre la cola incompleta, que se excluye al interpretar los eventos.
+  Tanto al lanzar como al liquidar, una línea JSON malformada o un evento
+  sin los campos necesarios detiene la interpretación. El lector termina
+  la lectura acotada y verifica de nuevo el hash del archivo. Si el prefijo
+  de lanzamiento quedó incompleto, los registros anteriores pueden descartar
+  una resta de sesión. El prefijo dañado no acredita un nuevo intervalo.
+  Si hay varios inicios en stdout o falta el final del archivo, los
+  registros estables aún permiten detectar una medición parcial o un
+  desacuerdo con stdout. En esos casos se descarta la resta de sesión.
+  Si la tarea cierra sin medición, se comprueban también los contadores
+  externos hasta el fin del worker. Un avance impide usar el acumulado
+  de sesión. Una medición propia ya verificada conserva su extremo.
+  Si el turno explícito coincide con la tarea cerrada y el stdout completo
+  acredita el límite, `fallback_task` guarda el hash del turno y los prefijos
+  de lanzamiento y cierre. En el primer turno de una sesión nueva solo hay
+  prefijo de cierre y `prior` es nulo. La próxima invocación puede recuperar ese límite
+  al verificar el prefijo y la misma tarea. Otra tarea sin medir rompe la
+  continuidad.
+  Los aumentos globales entre tareas quedan fuera del incremento siguiente.
+  Si dos tareas medidas compiten por la misma ventana sin identidad de
+  turno, el acumulado de sesión tampoco permite elegir entre ellas.
+  Tras una tarea anterior sin cierre, el primer contador del nuevo turno
+  identificado sirve de base para medir su incremento interno.
+  Si un fallo no dejó siquiera marcadores, la liquidación también consulta
+  el intento anterior inmediato del scheduler. Con varias mediciones,
+  `first_local` guarda el primer contador de la tarea para calcular ese
+  mínimo. Un cierre aislado puede delimitar el próximo intento aunque
+  se desconozca el consumo hasta ese cierre. El indicador opcional
+  `closed_after_gap` acredita el cierre de una tarea con cobertura
+  incompleta. Tras un aumento global, un único contador sin desglose puede
+  fijar ese cierre si avanza, se identifica el turno explícito y se verifica
+  su final dentro de la ventana del worker. Los intervalos parciales
+  anteriores sin ese indicador conservan su interpretación original.
+  Si falta el límite de una tarea intermedia o los contadores se contradicen,
+  el acumulado de sesión en stdout no prueba cuánto consumió la tarea actual.
+  Los incrementos independientes verificados siguen contando.
+  Si se confirma la identidad y terminación del worker sin resultado, se
+  fija un corte en `usage/stopped/<launch_intent_sha256>.json` incluso si
+  faltan contadores. Primero se confirman en SQLite los datos numéricos
+  del corte, su ruta y su digest. Una segunda transacción publica o verifica
+  el archivo protegido y liquida el hecho. Si se interrumpe, el reintento
+  estadístico verifica esa captura y no amplía la ventana leyendo
+  actividad posterior. Si el operador aborta durante esa espera, el hecho
+  y su límite conservan el estado y el `completion_fence_id` de la parada.
+  Mientras la propiedad sea incierta, el backfill
+  espera la comprobación del scheduler.
+- El journal protegido de Cursor SDK puede incluir registros numéricos
+  `usage_checkpoint` ligados al intento, despacho, run nativo y offset.
+  Sobreviven a la pérdida del worker y quedan sujetos al digest del journal.
+  Si la fuente carece de resultado al abortar, la intención de conciliación
+  autenticada puede fijar el journal. Antes de aceptar el resultado del
+  worker se comprueban las mediciones y los diagnósticos del journal.
+  Si el único offset es contradictorio, el consumo queda desconocido
+  incluso si el worker encuentra un acumulado. Otros offsets independientes
+  conservan su aporte parcial. Un acumulado
+  malformado deja un diagnóstico y los eventos válidos siguen siendo
+  parciales. Si un acumulado válido contradice la evidencia, tanto la
+  ingesta como el backfill conservan el conflicto y la medición anterior,
+  incluso si llega otro publicador. Esto también se aplica cuando el primer
+  evento verificable llega en la misma conciliación que el total contradictorio.
+  Repetir el resultado vacío del intento original o la misma publicación
+  parcial conserva la observación seleccionada y su procedencia.
+  Una lectura de conciliación puede fijar además el digest de su observación
+  en el registro de recuperación. Cuando solo hay conflicto, el registro
+  guarda `usage_conflict_metadata_sha256`. Si se pierde el worker, la
+  ingesta y el backfill verifican el vínculo con el envío, la identidad
+  nativa y los metadatos antes de confirmar el conflicto. En ausencia de
+  observaciones, el hecho conserva la cobertura desconocida y el diagnóstico
+  de conflicto al repetir el origen o recibir otra confirmación. El diagnóstico
+  de un acumulado malformado se guarda incluso cuando el replay solo repite
+  offsets conocidos. Si la conciliación solo aporta evidencia inválida, el
+  registro fija `usage_invalid_metadata_sha256` antes de la interrupción.
+  La reconstrucción valida el digest y el vínculo del único candidato, y
+  vuelve a comprobar los contadores. Una lectura sin uso no genera ese
+  diagnóstico. Al adoptar la primera cifra, el hecho conserva el diagnóstico
+  y la observación mantiene su procedencia. La captura registra el rechazo
+  de cada total terminal antes de sanitizar categorías no numéricas y
+  conserva ambos orígenes aunque sus contadores sanitizados coincidan.
+  Un evento de stream con una categoría no numérica guarda `rejected`
+  en el sobre sanitizado, sin persistir el valor original. Esa marca la
+  escribe el adaptador después de copiar los campos del proveedor, de
+  modo que un `rejected` posterior o anterior no la sustituye ni la
+  fabrica. El journal deja `native: null` para ese offset. La ingesta y la reconstrucción
+  respetan esos rechazos y no aceptan el candidato sanitizado como un
+  segundo acumulado válido. La recuperación
+  comprueba los eventos de los metadatos autenticados incluso si ninguno
+  aportó un offset válido.
+  Una lectura interrumpida puede aportar eventos completos como uso parcial.
+  Cada offset del mismo run nativo cuenta una vez.
+  El journal, la captura y la conciliación combinan categorías
+  opcionales compatibles para ese offset, incluido un cero explícito.
+  Dos cifras explícitas incompatibles generan un conflicto. Si un duplicado
+  está incompleto, el checkpoint guarda `native: null` y los hashes de
+  vínculo y offset. El conflicto excluye ese offset de la publicación
+  y conserva las mediciones independientes. Al reconstruir, el backfill
+  aplica las publicaciones autenticadas en orden de registro. La observación
+  original y la revisión que reúne varios eventos conservan identificadores
+  distintos y el hecho guarda los vínculos de las fuentes que aportaron.
+  Si `get_run()` y `wait()` discrepan, el scheduler conserva los eventos
+  verificados con cobertura parcial y registra el conflicto. Un total
+  nativo de `get_run()` sigue siendo evidencia aunque
+  falle el replay o falte el total de `wait()`. Si el journal acredita la
+  intención de envío sin registrar el identificador nativo y se descubre
+  un único candidato nuevo del agente, el worker guarda la lectura final
+  antes del replay en `usage/discovery/<attempt_id>.json`. El recibo vincula
+  los contadores al journal, al candidato y al intento de conciliación.
+  Ante un timeout, la ingesta comprueba su digest en el resultado autenticado.
+  Cuando la conciliación confirma el
+  total o lo aumenta, la observación parcial conserva su evidencia original.
+  El hecho selecciona una sola observación con el publicador de la conciliación.
+  El journal v2 autenticado puede acreditar un bloqueo de preparación
+  previo al envío. También puede acreditarlo junto con una conciliación
+  tras una interrupción o un aborto. El intento queda en `not_applicable`.
+  Encontrar otro run del mismo agente durante el aborto no acredita un envío.
+  Una nueva publicación puede quedar en `usage/revisions/` dentro de los
+  artefactos del run. La deuda estadística se procesa en tandas acotadas,
+  sin enviar prompts ni cambiar la reserva o el estado de recuperación.
 - Desde schema 21, `scheduler usage`, `scheduler sequence usage`, `tokenUsage`
   y las consultas de tokens del Dashboard leen hechos SQLite. No reabren
   artefactos para validar números. Un intento terminal sin hecho informa

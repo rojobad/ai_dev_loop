@@ -393,7 +393,8 @@ def _cursor_binding(effective: ProjectConfig) -> CursorBinding | CursorSdkBindin
         )
     return CursorSdkBinding(
         schema_version=2,
-        sdk_version=effective.cursor.sdk_version,
+        # Legacy YAML may name the old release. New bindings select the worker's SDK.
+        sdk_version="installed",
         model=effective.cursor.model,
         parameters=effective.cursor.parameters,
         credential_ref=effective.cursor.credential_ref,

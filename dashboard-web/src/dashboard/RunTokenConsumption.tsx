@@ -9,6 +9,7 @@ import {
 } from "./refreshCoordinator";
 import { formatInstant } from "./time";
 import {
+  amountDiagnostics,
   coverageLabel,
   configuredModelLabel,
   flowLabel,
@@ -67,13 +68,13 @@ function counterLabel(name: string): string {
   return nativeCategoryLabel(name);
 }
 
-function RowValues({ row }: { row: TokenUsageRow }): React.JSX.Element {
+function RowValues({ row, diagnostics }: { row: TokenUsageRow; diagnostics: string[] }): React.JSX.Element {
   return (
     <article className="token-detail-row">
       <h3>{configuredModelLabel(row.provider, row.configuredModel)} · {roleLabel(row.role)}</h3>
       <dl>
         <div><dt>Stage</dt><dd>{stageLabel(row.stage)}</dd></div>
-        <div><dt>Coverage</dt><dd>{coverageLabel(row.coverage)}</dd></div>
+        <div><dt>Coverage</dt><dd>{coverageLabel(row.coverage, diagnostics)}</dd></div>
         <div><dt>Known total</dt><dd>{formatTokenExact(row.knownTotalTokens)}</dd></div>
         <div><dt>Attempts</dt><dd>{row.knownAttempts} known, {row.partialAttempts} partial, {row.unknownAttempts} unknown</dd></div>
       </dl>
@@ -87,7 +88,7 @@ function RowValues({ row }: { row: TokenUsageRow }): React.JSX.Element {
       <ul>
         {Object.entries(row.categories).map(([name, category]) => (
           <li key={name}>
-            {counterLabel(name)}: {formatTokenExact(category.knownTotal)} · {coverageLabel(category.coverage)}
+            {counterLabel(name)}: {formatTokenExact(category.knownTotal)} · {coverageLabel(category.coverage, amountDiagnostics(diagnostics, category.knownTotal !== null))}
           </li>
         ))}
       </ul>
@@ -229,7 +230,7 @@ export function RunTokenConsumption({
                 <strong data-run-token-total={view.knownTotalTokens ?? ""}>
                   {formatTokenExact(view.knownTotalTokens)}
                 </strong>
-                {" · "}{coverageLabel(view.coverage)}
+                {" · "}{coverageLabel(view.coverage, view.diagnostics)}
                 {" · "}{authoritative.projectName}
               </p>
               <p className="panel-load-count">
@@ -237,7 +238,7 @@ export function RunTokenConsumption({
               </p>
               {view.knownTotalTokens === null ? <p className="token-state">Token amounts are unknown.</p> : null}
               {view.knownTotalTokens === 0 ? <p className="token-state">Recorded token total is 0.</p> : null}
-              {view.coverage === "partial" ? (
+              {view.coverage === "partial" && !view.diagnostics.includes("codex_historical_v1") ? (
                 <p className="token-state">Partial lower bound. Known amounts omit unrecorded consumption.</p>
               ) : null}
             </>
@@ -270,7 +271,7 @@ export function RunTokenConsumption({
                 <dl>
                   <div><dt>Short name</dt><dd>{authoritative.shortName}</dd></div>
                   <div><dt>Project</dt><dd>{authoritative.projectName}</dd></div>
-                  <div><dt>Coverage</dt><dd>{coverageLabel(data.source.coverage)}</dd></div>
+                  <div><dt>Coverage</dt><dd>{coverageLabel(data.source.coverage, view.diagnostics)}</dd></div>
                   <div><dt>Known total</dt><dd>{formatTokenExact(data.source.knownTotalTokens)}</dd></div>
                   <div><dt>Observed</dt><dd>{formatInstant(data.observedAt, filters.timeZone)}</dd></div>
                 </dl>
@@ -278,6 +279,9 @@ export function RunTokenConsumption({
                   <RowValues
                     key={`${row.provider}:${row.configuredModel ?? ""}:${row.role}:${row.stage}`}
                     row={row}
+                    diagnostics={amountDiagnostics(
+                      view.diagnostics, row.provider === "codex" && row.knownTotalTokens !== null,
+                    )}
                   />
                 ))}
                 <dl className="token-detail-ids">

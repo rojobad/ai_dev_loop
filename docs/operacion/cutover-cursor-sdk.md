@@ -59,7 +59,7 @@ no se instala.
 ## 3. Instalar el artefacto aceptado y provisionar la credencial
 
 Solo después de la aceptación completa y autorización de instalación, usa el
-wheel aceptado y el extra exacto, nunca el checkout cambiante:
+wheel aceptado con el extra de Cursor SDK:
 
 ```bash
 uv tool install --force \

@@ -72,6 +72,7 @@ function viewMessage(data: TokenUsageData, view: TokenUsageView): string | null 
   }
   if (view.knownTotalTokens === null) return "No known token consumption for this selection.";
   if (view.knownTotalTokens === 0) return "Recorded token total is 0.";
+  if (view.diagnostics.includes("codex_historical_v1")) return null;
   if (view.coverage === "partial") {
     return "Partial lower bound. Known amounts omit unrecorded consumption.";
   }
@@ -236,7 +237,9 @@ export function TokenAnalytics({
     <>
       <p>Models are the configured model on the authenticated invocation, qualified by provider. The same spelling on Cursor and Codex stays separate. An unrecorded model stays unrecorded.</p>
       <p>Widths use the producer&apos;s disjoint leaves for runs whose first execution launch is in the applied scope. Later direct usage of those runs is included. Cache and reasoning are counted once. Unknown amounts have no width.</p>
-      <p>A partial total is a lower bound. Model and role selection filters these three charts locally and does not change Inspection scope, the run map, or the selected run.</p>
+      <p>{view?.diagnostics.includes("codex_historical_v1")
+        ? "Historical Codex totals may include overlapping session counts."
+        : "A partial total is a lower bound."} Model and role selection filters these three charts locally and does not change Inspection scope, the run map, or the selected run.</p>
       <p>Choose several models using the checkboxes. With no specific models selected, all models are included. Clicking a model in a chart toggles it; a role or leaf adds its model and applies that role. Clear selection resets both filters.</p>
     </>
   );
@@ -259,8 +262,8 @@ export function TokenAnalytics({
             {data ? <p>{data.cohortRunCount} started runs in Inspection scope.</p> : null}
             {data && view ? <>
               {message ? <p>{message}</p> : null}
-              {view.diagnostics.length ? (
-                <p>Usage diagnostics: {view.diagnostics.join(", ")}.</p>
+              {data.source.diagnostics.length ? (
+                <p>Usage diagnostics: {data.source.diagnostics.join(", ")}.</p>
               ) : null}
             </> : null}
           </InformationControl>
@@ -287,7 +290,7 @@ export function TokenAnalytics({
               data-token-project={data.filters.projectName ?? ""}
             >
               Known total <strong>{formatTokenExact(view.knownTotalTokens)}</strong>
-              {" · "}{coverageLabel(view.coverage)}
+              {" · "}{coverageLabel(view.coverage, view.diagnostics)}
             </p>
             {message && view.coverage !== "partial" ? <p className="token-state">{message}</p> : null}
             <div className="token-facets">
@@ -365,7 +368,7 @@ export function TokenAnalytics({
             <h2 id="token-categories-heading">Token categories</h2>
             <InformationControl label="Token categories">
               <p>Columns are normalized counters and can overlap. Do not add input, cache, output, and reasoning together. They are not the disjoint leaves used by Token flow.</p>
-              <p>An em dash is an absent or unknown cell. A measured zero stays zero. A partial cell is a lower bound, marked by its border.</p>
+              <p>An em dash is an absent or unknown cell. A measured zero stays zero. A border marks partial coverage.</p>
             </InformationControl>
           </div>
           {showHeatmap && view ? (

@@ -20,7 +20,8 @@ dependencies = [
 
 [project.optional-dependencies]
 cursor-sdk = [
-    "cursor-sdk==1.0.37",
+    "cursor-sdk>=1.1.0",
+    "packaging>=24",
 ]
 dev = [
     "build>=1.0",

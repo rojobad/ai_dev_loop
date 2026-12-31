@@ -19,6 +19,7 @@ from ai_dev_loop.scheduler.application.fake_attempt_backend import FakeAgentProc
 from ai_dev_loop.scheduler.application.start import start_run
 from ai_dev_loop.scheduler.application.submission import SubmitOptions, submit_run
 from ai_dev_loop.scheduler.application.tick import TickService
+from ai_dev_loop.scheduler.application.token_usage_query import scheduler_usage
 from ai_dev_loop.scheduler.domain.codex_contract import (
     BOOTSTRAP_CODEX_IMPLEMENTER_EFFECT_KIND,
     BOOTSTRAP_CODEX_REVIEW_EFFECT_KIND,
@@ -197,7 +198,9 @@ def test_findings_resume_exact_implementer_with_exact_correction_prompt(
     assert "--last" not in log_text
 
 
+@pytest.mark.parametrize("pending", [False, True])
 def test_reviewer_identity_collision_blocks_instead_of_sharing_implementer_session(
+    pending: bool,
     git_repo: Path,
     scheduler_paths: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
@@ -205,9 +208,27 @@ def test_reviewer_identity_collision_blocks_instead_of_sharing_implementer_sessi
     monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_EDIT_PATH", "identity-collision.txt")
     monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_SESSION_ID", IMPLEMENTER_ID)
     monkeypatch.setenv("FAKE_CODEX_REVIEWER_SESSION_ID", IMPLEMENTER_ID)
+    monkeypatch.setenv(
+        "FAKE_CODEX_IMPLEMENTER_USAGE_SEQUENCE_JSON", '[{"input_tokens":80,"output_tokens":20}]'
+    )
+    monkeypatch.setenv(
+        "FAKE_CODEX_REVIEW_USAGE_SEQUENCE_JSON", '[{"input_tokens":125,"output_tokens":35}]'
+    )
     run_id = _submit(git_repo, scheduler_paths)
     start_run(run_id, db_path=scheduler_paths["db_path"])
     tick = _tick(git_repo, scheduler_paths)
+
+    if pending:
+        original = tick.store.insert_usage_observation
+
+        def fail_implementer(conn, values):
+            if values["role"] == "implementer":
+                with patch.object(tick.store, "usage_write_fault", "insert_observation"):
+                    original(conn, values)
+            else:
+                original(conn, values)
+
+        monkeypatch.setattr(tick.store, "insert_usage_observation", fail_implementer)
 
     for _ in range(50):
         tick.run_once()
@@ -219,3 +240,36 @@ def test_reviewer_identity_collision_blocks_instead_of_sharing_implementer_sessi
         raise AssertionError("reviewer identity collision did not block")
 
     assert state.block_reason_kind == "agent_identity_collision"
+    if pending:
+        from ai_dev_loop.scheduler.application.usage_ingestion import reconcile_unacknowledged_usage
+
+        with tick.store.begin_read() as conn:
+            assert [
+                tuple(r)
+                for r in conn.execute(
+                    "SELECT role, settlement_status FROM scheduler_usage_attempt_facts ORDER BY role"
+                )
+            ] == [("implementer", "pending"), ("reviewer", "settled")]
+            assert (
+                conn.execute("SELECT count(*) FROM scheduler_codex_usage_boundaries").fetchone()[0]
+                == 1
+            )
+            assert (
+                conn.execute("SELECT count(*) FROM scheduler_codex_usage_identities").fetchone()[0]
+                == 2
+            )
+        intermediate = scheduler_usage(run_id, **scheduler_paths).direct
+        assert intermediate.known_total_tokens is None
+        assert "codex_unverified_origin" in intermediate.diagnostics
+        monkeypatch.setattr(tick.store, "insert_usage_observation", original)
+        reconcile_unacknowledged_usage(tick.store, tick.artifacts, now=datetime.now(UTC))
+    report = scheduler_usage(run_id, **scheduler_paths).direct
+    assert report.known_total_tokens == 100
+    assert report.coverage == "partial"
+    assert "codex_unverified_origin" in report.diagnostics
+    assert IMPLEMENTER_ID not in report.model_dump_json()
+    with tick.store.begin_read() as conn:
+        assert sorted(
+            json.loads(r[0])["total_tokens"]
+            for r in conn.execute("SELECT normalized_payload FROM scheduler_usage_observations")
+        ) == [100, 160]

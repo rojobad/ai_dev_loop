@@ -7,11 +7,13 @@ import { SVGRenderer } from "echarts/renderers";
 
 import { cursorCodexTokenUsage, mixedTokenUsage } from "./test-fixtures";
 import {
+  coverageLabel,
   facetsFromSelection,
   formatTokenExact,
   positiveFlowTotal,
   projectTokenUsage,
   reconcileTokenFacets,
+  runConsumptionOption,
   tokenHeatmapOption,
   tokenSankeyHeight,
   tokenSankeyOption,
@@ -151,6 +153,49 @@ function fiveLeafRow(model: string): TokenUsageRow {
 }
 
 describe("T292-02 token chart arithmetic", () => {
+  it("D-04 keeps historical attribution on filtered models and tooltips", () => {
+    const data = cursorCodexTokenUsage();
+    data.source.diagnostics = ["codex_historical_v1"];
+    const view = projectTokenUsage(data, {
+      models: [{ provider: "codex", configuredModel: "shared" }], role: null,
+    });
+    expect(view.heatmap.map((row) => row.label)).toEqual(["Codex · shared"]);
+    expect(coverageLabel("partial", view.diagnostics)).toBe("Historical v1 · partial");
+    const option = tokenSankeyOption(view);
+    const formatter = (option.tooltip as { formatter: (value: unknown) => string }).formatter;
+    const html = formatter({ data: { displayLabel: "Codex", exact: 50, coverage: "partial", tokenSelection: { provider: "codex" } } });
+    expect(html).toContain("Historical v1");
+    expect(html).not.toContain("lower bound");
+    expect(coverageLabel("partial", ["codex_delta_v1"])).toBe("Partial lower bound");
+  });
+
+  it("scopes historical coverage to Codex amounts in totals and each chart", () => {
+    const data = cursorCodexTokenUsage();
+    data.source.diagnostics = ["codex_historical_v1", "usage_source_debt"];
+    data.source.coverage = "partial";
+    for (const row of data.rows) row.coverage = "partial";
+    for (const provider of ["cursor", "codex", null] as const) {
+      const models = provider ? [{ provider, configuredModel: "shared" }] : [];
+      const view = projectTokenUsage(data, { models, role: null });
+      expect(view.knownTotalTokens).toBe(provider === "cursor" ? 140 : provider === "codex" ? 115 : 255);
+      expect(coverageLabel(view.coverage, view.diagnostics)).toBe(
+        provider === "cursor" ? "Partial lower bound" : "Historical v1 · partial",
+      );
+      expect(view.diagnostics).toContain("usage_source_debt");
+      for (const chart of [tokenSankeyOption, tokenSunburstOption, tokenHeatmapOption, runConsumptionOption]) {
+        const tooltip = chart(view).tooltip as { formatter: (value: unknown) => string };
+        for (const row of data.rows.filter((item) => !provider || item.provider === provider)) {
+          const dataPoint = { displayLabel: row.provider, exact: row.knownTotalTokens, coverage: row.coverage, tokenSelection: row };
+          expect(tooltip.formatter({ data: dataPoint })).toContain(
+            row.provider === "cursor" ? "Partial lower bound" : "Historical v1 · partial",
+          );
+          expect(tooltip.formatter({ data: { ...dataPoint, exact: null } })).not.toContain("Historical v1");
+        }
+      }
+    }
+    expect(data.source.diagnostics).toContain("codex_historical_v1");
+  });
+
   it("unions multiple provider-qualified models once across all three charts", () => {
     const rows = cursorCodexTokenUsage().rows;
     const data = withRows([...rows, { ...rows[0], configuredModel: "excluded" }]);

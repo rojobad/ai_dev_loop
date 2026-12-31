@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ai_dev_loop.fresh_codex_reviewer import classify_bootstrap_session_id_from_text
@@ -62,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--launch-nonce", required=True)
     parser.add_argument("--dispatch-id", required=True)
     parser.add_argument("--effect-kind", required=True)
+    parser.add_argument("--db-path")
     args = parser.parse_args(argv)
 
     run_root = run_artifact_root(Path(args.artifact_root), args.run_id)
@@ -97,7 +99,12 @@ def main(argv: list[str] | None = None) -> int:
             launch_intent_sha256=args.launch_intent_sha256,
             effect_kind=effect_kind,
         )
-        outcome = _execute(evidence, run_root, args.run_id)
+        outcome = _execute(
+            evidence,
+            run_root,
+            args.run_id,
+            db_path=Path(args.db_path) if args.db_path else None,
+        )
     except Exception as exc:
         return _write_attempt_artifacts(
             stdout_path=stdout_path,
@@ -144,7 +151,13 @@ def main(argv: list[str] | None = None) -> int:
     )
 
 
-def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[str, object]:
+def _execute(
+    evidence: dict[str, object],
+    run_root: Path,
+    run_id: str,
+    *,
+    db_path: Path | None = None,
+) -> dict[str, object]:
     effect_kind = str(evidence["effect_kind"])
     raw_iteration = evidence.get("iteration")
     iteration = raw_iteration if isinstance(raw_iteration, int) else 1
@@ -197,6 +210,7 @@ def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[s
 
     before_text = _status_text(repo_root)
     atomic_write_text(run_root / before_rel, before_text, sensitive=True)
+    usage_start = datetime.now(UTC)
     process = run_process_streaming(
         args,
         cwd=repo_root,
@@ -210,6 +224,7 @@ def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[s
         max_stderr_bytes=MAX_CODEX_CAPTURE_STDERR_BYTES,
         drain_after_limit=True,
     )
+    usage_stop = datetime.now(UTC)
     after_text = _status_text(repo_root)
     atomic_write_text(run_root / after_rel, after_text, sensitive=True)
     partial_work_sha256 = worktree_content_fingerprint(repo_root, status_text=after_text)
@@ -291,6 +306,10 @@ def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[s
     }
     atomic_write_json(run_root / metadata_rel, metadata, sensitive=True)
     usage_capture = capture_codex_usage_safely(
+        invocation=evidence,
+        start=usage_start,
+        stop=usage_stop,
+        session_id=captured_session,
         run_root=run_root,
         run_id=run_id,
         role="implementer",
@@ -300,7 +319,9 @@ def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[s
         source_dispatch_id=str(evidence["dispatch_id"]),
         source_artifact_path=events_rel,
         source_artifact_sha256=sha256_file(events_path),
-        capture_complete=not truncated,
+        # Only stdout carries the usage JSONL. Keep the combined operational flag.
+        capture_complete=not process.stdout_truncated,
+        db_path=db_path,
     )
     # A nonzero result with a resolved process and authenticated identity may be
     # reclassified by the scheduler's bounded post-failure capacity probe. Keep
@@ -331,6 +352,8 @@ def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[s
         "failure_code": limit_classification.code.value,
         "limit_evidence_kind": limit_classification.evidence.value,
         "output_incomplete": truncated,
+        "stdout_truncated": process.stdout_truncated,
+        "stderr_truncated": process.stderr_truncated,
         "session_id": captured_session or "",
         "bootstrap_uncertainty_reason": uncertainty or "",
         "session_capture_path": session_rel or "",

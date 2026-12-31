@@ -179,6 +179,8 @@ def test_sdk_storage_binding_versions_preserve_historical_json_and_freeze_sqlite
         "setting_sources": ("project",),
         "sandbox": "enabled",
     }
+    with pytest.raises(ValidationError, match="original version"):
+        CursorSdkBinding(**{**common, "sdk_version": "installed"})
     historical = CursorSdkBinding(**common)
     historical_payload = historical.model_dump(mode="json")
     assert historical_payload["schema_version"] == 1

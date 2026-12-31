@@ -77,7 +77,7 @@ _ZERO = {
 }
 _ZERO_REVIEW = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}
 _CURSOR = {
-    "input_tokens": 4820,
+    "input_tokens": 7380,
     "output_tokens": 139,
     "cache_read_tokens": 2560,
     "cache_write_tokens": 0,
@@ -153,6 +153,7 @@ def test_a01_a02_one_file_restore_preserves_statistics_without_external_roots(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
     _rename_project(git_repo, "fixture-alpha")
     clones = {
         name: _clone(git_repo, tmp_path / name)
@@ -718,7 +719,7 @@ def _assert_same_statistics(live: dict[str, object], restored: dict[str, object]
     right = _statistics(restored)
     diffs = _diff_paths(left, right)
     assert diffs == [], "\n".join(diffs[:40])
-    assert live["schema_version"] == restored["schema_version"] == 22
+    assert live["schema_version"] == restored["schema_version"] == 24
 
 
 def _diff_paths(left: object, right: object, prefix: str = "") -> list[str]:
@@ -745,7 +746,7 @@ def _assert_restore_safety(snapshot: dict[str, object], state_home: Path) -> Non
     assert snapshot["opener_calls"] == 0
     assert snapshot["artifact_root_exists"] is False
     assert snapshot["database_sha256_before"] == snapshot["database_sha256_after"]
-    assert snapshot["schema_version_after"] == 22
+    assert snapshot["schema_version_after"] == 24
     review = _mapping(_mapping(snapshot["review_content"])["data"])
     assert review["available"] is False
     assert review["reason"] == "not_recorded"

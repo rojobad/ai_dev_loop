@@ -13,8 +13,8 @@
     "dashboard-web/src/dashboard/DashboardChart.tsx": "107a93d7e7bd70c5862514215f79e7ab104058273cdeac3612685c562ae75d28",
     "dashboard-web/src/dashboard/InformationControl.tsx": "ce842398b7610ea90a550ba0d39e6feaebff37a7654dcdfcfa860c845cc7dbe0",
     "dashboard-web/src/dashboard/RunMap.tsx": "c6ff7f8c114f38d8580936d4551cbc4bffd28a0343bc555623f553ab7bd1490e",
-    "dashboard-web/src/dashboard/RunTokenConsumption.tsx": "8bb56f9762b33e9b8a2492a7be1ac45459d89483c2f76478c2aa6ad86001062f",
-    "dashboard-web/src/dashboard/TokenAnalytics.tsx": "d045a28c6317eb77e39636caafea786a3a9d661f44c9694a7c626587b4492b52",
+    "dashboard-web/src/dashboard/RunTokenConsumption.tsx": "be9935fcad140391037e20133043be4baac6cba4a194fc9dfbc8213b3cd3b347",
+    "dashboard-web/src/dashboard/TokenAnalytics.tsx": "eb8615e161543d238080c799d2d66db865f6af0da47dbd0c187ecd976609c073",
     "dashboard-web/src/dashboard/TokenModelSelect.tsx": "bca9899e455d1f92d8d134f6b4cd0b82c091000592492c1ccd1030b10cfb75bf",
     "dashboard-web/src/dashboard/charts.ts": "6ffb14c6c383574ba1d656807dea443f479382ba2e6b0cb879202c966312fbd8",
     "dashboard-web/src/dashboard/coordinated-data-source.ts": "04ddd94bc154517c1ea6398d83aea4195ab4e90c01450ec8aa0a6781c1645c67",
@@ -22,21 +22,21 @@
     "dashboard-web/src/dashboard/parsers.ts": "b9d71b61076b22ecad8f9efd7443d8b37f719e97ba43292088681e449581e441",
     "dashboard-web/src/dashboard/refreshCoordinator.ts": "509b61f8f40c12612b7f9990b066acdc51c3cde5ac2bf94441156aa6fc62ad67",
     "dashboard-web/src/dashboard/time.ts": "648fd73c8f791bbad4b78eb665378bba0b451a90d501fd7568fe60ab1a335f66",
-    "dashboard-web/src/dashboard/tokenCharts.ts": "4f564a41dba89585c692e6ae7f74cfafb5ff22d073bdd6e2f0bc79a6c9199268",
+    "dashboard-web/src/dashboard/tokenCharts.ts": "c65c3f5f362240f18182362d7d57d40668952310ef8f625e405ca4c2279a31d0",
     "dashboard-web/src/dashboard/types.ts": "3824c28c5c9e6d432bf95826d4cbdb7019f93c3e16c32a3f4fc2dd9700716f57",
     "dashboard-web/src/main.tsx": "789172e299060b2876fd614c5327c9e8dfc64bbac1871066232b88e20c7c7e3a",
-    "dashboard-web/src/styles.css": "34a341aaa5fdb4ee2d393f0dbb7dadf0734337bffab1a06725aeda3ce594837d",
+    "dashboard-web/src/styles.css": "e73f59450b7a823061175d9e50ccaed28317638982f12267c560c2f656afc0fa",
     "dashboard-web/tsconfig.json": "6d00d89c7b11aedea1e8861b32024f3202a95ffda62e506e5ea9c00b22b35891",
     "dashboard-web/vite.config.ts": "aa460188ccaf49a342a7c3661cc08b63b7acbef596adb2625dfce7b3b75d4afb"
   },
   "outputs": {
     "assets/dashboard.css": {
-      "sha256": "cc25a73c0765f889166c44ad86039e1cb481c205c8e22035ecdd13f019d6df49",
-      "size": 13305
+      "sha256": "959aba2619bb3e3ff81910163db1fe217f497eeb65d7a92b04095239f73cc913",
+      "size": 13317
     },
     "assets/dashboard.js": {
-      "sha256": "b19e99390e23212b4ccae4bc334bec97d0a23140c8f20b9169b82d098205c416",
-      "size": 972153
+      "sha256": "111bf6468b8789287a45117988fabfb26d180e1e6cae71a36c12f41e55423a13",
+      "size": 972878
     },
     "index.html": {
       "sha256": "4daf46ff9a868dacd44afbce2f2edbd36434b3b0479007d452e2cf13f04cf1c7",

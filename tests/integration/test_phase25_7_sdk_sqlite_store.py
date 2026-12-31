@@ -1,4 +1,4 @@
-"""Offline checks for the pinned SDK's public native SQLite surfaces."""
+"""Offline checks for the installed SDK's public native SQLite surfaces."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ai_dev_loop.integrations.cursor_sdk.adapter import (
     resolve_cursor_sdk_native_bridge_command,
+    supported_sdk_version,
 )
 
 
@@ -21,8 +22,8 @@ def _sdk_layout() -> tuple[Path, Path, Path]:
     package_root = Path(distribution.locate_file("cursor_sdk")).resolve()
     bridge_root = package_root / "_vendor" / "bridge"
     node = bridge_root / "bin" / "node"
-    assert node.is_file(), "pinned cursor-sdk extra must provide its bundled Node runtime"
-    assert distribution.version == "1.0.37"
+    assert node.is_file(), "installed cursor-sdk extra must provide its bundled Node runtime"
+    assert supported_sdk_version(distribution.version)
     return bridge_root, node, bridge_root / "node_modules/@cursor/sdk/dist/esm/sqlite.js"
 
 

@@ -44,7 +44,7 @@ Requisitos:
   config v1 no resuelve ni requiere Cursor. Un provider efectivo Cursor con
   config v1 falla antes de publicar el run y debe migrar a config v2.
 
-Config v2 describe el Cursor SDK local fijado a 1.0.37. Con implementer Cursor,
+Config v2 usa el SDK local de Cursor instalado en el entorno del worker. Con implementer Cursor,
 submit congela la selección completa y SQLite/layout en contexto v9; package,
 credencial, initializer, bridge, auth y catálogo se verifican dentro del intento
 aislado, no durante submit. Un

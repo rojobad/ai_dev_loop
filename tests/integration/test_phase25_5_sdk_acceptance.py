@@ -351,7 +351,7 @@ def test_exact_source_sdk_config_runs_initial_correction_and_read_only_views(
         "FAKE_CURSOR_SDK_USAGE_JSON",
         json.dumps(
             {
-                "input_tokens": 11,
+                "input_tokens": 14,
                 "output_tokens": 7,
                 "cache_read_tokens": 3,
                 "cache_write_tokens": 0,
@@ -440,14 +440,15 @@ def test_exact_source_sdk_config_runs_initial_correction_and_read_only_views(
         SqliteSchedulerStore.open_readonly(db), artifact_root=artifacts
     ).run_report(run_id)
     assert usage.direct.coverage == "complete"
-    assert usage.direct.known_total_tokens == 58
+    # The reviewer resumes one session. Its snapshots of 7 and 9 add 7 then 2.
+    assert usage.direct.known_total_tokens == 21 + 21 + 9
     assert {
         (item.provider, item.role, item.stage): item.known_total_tokens
         for item in usage.direct.breakdowns
     } == {
         ("cursor", "implementer", "initial"): 21,
         ("cursor", "implementer", "correction"): 21,
-        ("codex", "reviewer", "review"): 16,
+        ("codex", "reviewer", "review"): 9,
     }
     assert {(item.provider, item.role) for item in usage.direct.breakdowns} == {
         ("cursor", "implementer"),

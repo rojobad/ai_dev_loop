@@ -102,6 +102,11 @@ from ai_dev_loop.scheduler.application.usage_backfill import (
     render_backfill_report,
     run_usage_backfill,
 )
+from ai_dev_loop.scheduler.application.usage_recalculate import (
+    parse_usage_recalculate_request,
+    render_recalculate_report,
+    run_usage_recalculate,
+)
 from ai_dev_loop.scheduler.domain.cursor_sdk_retention import (
     CURSOR_STORE_CLEANUP_CONFIRMATION,
 )
@@ -511,6 +516,74 @@ def scheduler_usage_backfill_command(
         )
         result = run_usage_backfill(request)
         typer.echo(render_backfill_report(result, output=output.value), nl=False)
+
+    _handle(run)
+
+
+@scheduler_app.command("usage-recalculate")
+def scheduler_usage_recalculate_command(
+    all_runs: Annotated[
+        bool,
+        typer.Option("--all", help="Select every run in the existing ledger."),
+    ] = False,
+    check: Annotated[
+        bool,
+        typer.Option("--check", help="Evaluate a proposal without writing or migrating."),
+    ] = False,
+    apply: Annotated[
+        bool,
+        typer.Option("--apply", help="Publish one approved historical proposal."),
+    ] = False,
+    expected_digest: Annotated[
+        str | None,
+        typer.Option("--expected-digest", help="Approved proposal or active publication digest."),
+    ] = None,
+    resume: Annotated[
+        str | None,
+        typer.Option("--resume", help="Continue one existing recalculation job."),
+    ] = None,
+    revert: Annotated[
+        str | None,
+        typer.Option("--revert", help="Withdraw the named active publication revision."),
+    ] = None,
+    batch_size: Annotated[
+        int,
+        typer.Option("--batch-size", help="Maximum attempts shown or written in one batch."),
+    ] = 32,
+    offset: Annotated[
+        int,
+        typer.Option("--offset", help="Detail page offset in canonical attempt order."),
+    ] = 0,
+    max_attempts: Annotated[
+        int,
+        typer.Option("--max-attempts", help="Maximum attempts visited while inventorying."),
+    ] = 100000,
+    include_codex_rollouts: Annotated[
+        bool,
+        typer.Option(
+            "--include-codex-rollouts",
+            help="Recover demonstrable Codex increments from ledger-bound session rollouts.",
+        ),
+    ] = False,
+    output: OutputOption = DEFAULT_OUTPUT,
+) -> None:
+    """Preview, publish, resume, or revert historical token recalculation."""
+
+    def run() -> None:
+        request = parse_usage_recalculate_request(
+            all_runs=all_runs,
+            check=check,
+            apply=apply,
+            resume_job_id=resume,
+            revert=revert,
+            expected_digest=expected_digest,
+            batch_size=batch_size,
+            offset=offset,
+            max_attempts=max_attempts,
+            include_codex_rollouts=include_codex_rollouts,
+        )
+        result = run_usage_recalculate(request)
+        typer.echo(render_recalculate_report(result, output=output.value), nl=False)
 
     _handle(run)
 

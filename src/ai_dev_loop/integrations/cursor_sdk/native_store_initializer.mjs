@@ -1,4 +1,4 @@
-/** Configure the pinned SDK's native SQLite store before its original bridge starts. */
+/** Configure the bundled SDK's native SQLite store before its original bridge starts. */
 
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";

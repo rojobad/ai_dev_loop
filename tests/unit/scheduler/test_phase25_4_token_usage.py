@@ -23,7 +23,7 @@ from ai_dev_loop.state import atomic_write_text
 def test_u01_cursor_and_codex_normalization_uses_independent_expected_values() -> None:
     cursor_native, cursor = normalize_cursor_usage(
         {
-            "input_tokens": 4820,
+            "input_tokens": 7380,
             "output_tokens": 139,
             "cache_read_tokens": 2560,
             "cache_write_tokens": 0,
@@ -35,6 +35,7 @@ def test_u01_cursor_and_codex_normalization_uses_independent_expected_values() -
     assert cursor.reasoning_output == 118
     assert cursor.output_total == 139
     assert cursor.input_total == 7380
+    assert cursor.input_uncached == 4820
     assert cursor_native.total_tokens == 7519
 
     codex_native, codex = normalize_codex_usage(
@@ -65,6 +66,44 @@ def test_u01_cursor_and_codex_normalization_uses_independent_expected_values() -
 def test_u01_codex_rejects_non_strict_or_contradictory_counters(payload: object) -> None:
     with pytest.raises((ValidationError, ValueError)):
         normalize_codex_usage(payload)
+
+
+def test_u01_cursor_rejects_privacy_safe_stream_rejection_flag() -> None:
+    payload = {
+        "input_tokens": 10,
+        "output_tokens": 20,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "total_tokens": 30,
+        "rejected": True,
+    }
+    with pytest.raises(ValueError, match="rejected"):
+        normalize_cursor_usage(payload)
+    omitted = dict(payload)
+    omitted.pop("rejected")
+    native, normalized = normalize_cursor_usage(omitted)
+    assert native.total_tokens == 30
+    assert normalized.total_tokens == 30
+    zero = dict(omitted, reasoning_tokens=0)
+    assert normalize_cursor_usage(zero)[0].reasoning_tokens == 0
+
+
+def test_cursor_cache_is_a_subset_of_input_and_is_never_counted_twice() -> None:
+    counters = {
+        "input_tokens": 100,
+        "output_tokens": 11,
+        "cache_read_tokens": 60,
+        "cache_write_tokens": 10,
+        "total_tokens": 111,
+    }
+    native, normalized = normalize_cursor_usage(counters)
+    assert native.input_tokens == normalized.input_total == 100
+    assert normalized.input_uncached == 30
+    assert normalized.total_tokens == 111
+    with pytest.raises(ValueError, match="cached input"):
+        normalize_cursor_usage({**counters, "cache_write_tokens": 41})
+    with pytest.raises(ValueError, match="total_tokens"):
+        normalize_cursor_usage({**counters, "total_tokens": 181})
 
 
 def test_u01_publication_is_idempotent_partial_aware_and_conflict_safe(tmp_path) -> None:
@@ -232,7 +271,7 @@ def test_f05_malformed_cursor_source_keeps_valid_lower_bound_partial(tmp_path) -
     atomic_write_text(run_root / source, "{}", sensitive=True)
     source_sha = __import__("hashlib").sha256(b"{}").hexdigest()
     valid = {
-        "input_tokens": 4820,
+        "input_tokens": 7380,
         "output_tokens": 139,
         "cache_read_tokens": 2560,
         "cache_write_tokens": 0,

@@ -116,6 +116,15 @@ class CursorSdkReconciliationRecordV1(DomainModel):
         "native_unavailable",
         "abort_reconciled",
     ]
+    usage_observation_sha256: Sha256Hex | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    usage_conflict_metadata_sha256: Sha256Hex | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    usage_invalid_metadata_sha256: Sha256Hex | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     cancellation_requested: bool = False
     terminal_response_path: NonEmptyStr | None = None
     terminal_response_sha256: Sha256Hex | None = None
@@ -124,6 +133,13 @@ class CursorSdkReconciliationRecordV1(DomainModel):
 
     @model_validator(mode="after")
     def bindings_agree(self) -> CursorSdkReconciliationRecordV1:
+        if (self.usage_conflict_metadata_sha256 or self.usage_invalid_metadata_sha256) and (
+            (self.usage_conflict_metadata_sha256 and self.usage_invalid_metadata_sha256)
+            or self.usage_observation_sha256
+            or not self.native_run_id
+            or self.candidate_run_ids != (self.native_run_id,)
+        ):
+            raise ValueError("invalid diagnostic-only SDK binding")
         if len(set(self.baseline_run_ids)) != len(self.baseline_run_ids):
             raise ValueError("baseline run identities must be unique")
         if len(set(self.candidate_run_ids)) != len(self.candidate_run_ids):

@@ -372,6 +372,16 @@ ai_dev_loop scheduler usage <run-id> [--output text|json]
 ai_dev_loop scheduler usage-backfill (--all | --run-id ID | --project-name NAME)
     (--check | --apply) [--batch-size N] [--max-attempts N] [--resume JOB_ID]
     [--output text|json]
+ai_dev_loop scheduler usage-recalculate --all --check
+    [--include-codex-rollouts] [--batch-size N] [--offset N] [--max-attempts N]
+    [--output text|json]
+ai_dev_loop scheduler usage-recalculate --all --apply --expected-digest SHA256
+    [--include-codex-rollouts] [--batch-size N] [--max-attempts N]
+    [--output text|json]
+ai_dev_loop scheduler usage-recalculate --resume JOB_ID
+    [--batch-size N] [--max-attempts N] [--output text|json]
+ai_dev_loop scheduler usage-recalculate --revert REVISION --expected-digest SHA256
+    [--output text|json]
 ai_dev_loop scheduler list [--output text|json]
 ai_dev_loop scheduler abort <run-id> [--output text|json]
 ai_dev_loop scheduler history <run-id> [--limit N] [--order oldest|newest] [--output text|json]
@@ -395,8 +405,8 @@ el contexto enviado; la salida indica el limite enviado solo cuando difiere.
 
 `scheduler usage` es una consulta de solo lectura. Separa el consumo directo del
 run y el total de su linaje de recuperación; `scheduler sequence usage` agrega una
-vez cada run adoptado por el linaje de fases. Ambos muestran el total conocido como
-cota inferior y cobertura `complete`, `partial`, `unknown` o `not_applicable`.
+vez cada run adoptado por el linaje de fases. Ambos muestran el total conocido y
+la cobertura `complete`, `partial`, `unknown` o `not_applicable`.
 Conservan categorías nativas y atribuyen Cursor/Codex por rol y etapa. No calculan
 costos, no ejecutan proveedores y no reescriben artefactos históricos. En un
 ledger schema 21 o posterior leen hechos SQLite ya importados. Si un intento
@@ -404,18 +414,152 @@ terminal todavía no tiene hecho, el total permanece desconocido y el diagnósti
 es `backfill_required`. Un ledger más antiguo sigue leyendo artefactos y no se
 migra al consultarlo.
 
+Desde el esquema 23, `codex_delta_v1` indica que los intentos nuevos de Codex
+aportan el incremento de su propia sesión y rol. Por ejemplo, tres cierres de
+100, 160 y 210 tokens aportan 100, 60 y 50. Si el último pertenece a un
+sucesor, su directo muestra 50 y el linaje 210. El filtro nunca cambia el
+límite de partida. Sin un límite anterior verificable, `codex_boundary_gap`
+deja ese tramo fuera del total. Un cero medido sí cuenta.
+
+Desde el esquema 24, una publicación histórica activa sustituye esas
+lecturas públicas por la contribución publicada de cada intento incluido.
+`history_publication_v1` marca esa selección cuando el alcance
+consultado incluye intentos de la revisión activa. Un intento posterior
+al corte publicado sigue el contrato vigente y no se mezcla con el
+original histórico.
+
+Codex puede emitir los contadores en `stdout`. Si solo se trunca `stderr`, el
+scheduler conserva los incrementos verificados aunque bloquee al implementador
+por salida incompleta. Si se trunca `stdout`, el prefijo medido puede aportar
+tokens, pero no sirve de base para calcular el incremento siguiente. En el
+ejemplo anterior, si solo hay evidencia de `stdout`, truncarla después de
+recibir 160 deja el tercer incremento sin determinar y el total conocido en 160.
+
+Un fallo, una cancelación o un timeout también pueden aportar tokens. Si el
+rollout privado de la sesión autenticada de Codex permite delimitar la tarea,
+el scheduler mide su incremento. Con un éxito a 100, un fallo hasta 140 y un
+reintento a 210, los aportes respectivos son 100, 40 y 70. Un desacuerdo
+entre ambos acumulados produce `codex_rollout_conflict` y excluye esa cifra.
+Si una tarea intermedia carece de contadores o el último incremento contradice
+el acumulado, `codex_rollout_attribution_gap` impide atribuir a la tarea nueva
+el salto de toda la sesión. Se conservan los tramos medidos por separado.
+Si entre el último límite a 100 y la reanudación otra tarea llegó a 130,
+un stdout de sesión a 140 sin contador local de la tarea reanudada deja
+el aporte desconocido, incluso si el rollout permanece sin cambios o el
+último registro llega truncado. Se conserva esa exclusión si el archivo
+ya estaba dañado al lanzar el intento o si un evento posterior carece
+de datos obligatorios. Si la tarea cierra sin medición y el contador
+avanza fuera de ella antes de terminar el worker, `codex_rollout_global_gap`
+deja el aporte desconocido incluso en la primera tarea. Una notificación
+que repite el acumulado sin cambios permite usar el stdout verificado.
+En una sesión nueva, las notificaciones de cuota a cero anteriores a la
+primera tarea conservan el origen autenticado y no descartan el consumo
+verificado de esa tarea. Un aumento global previo sigue excluyendo el
+consumo ajeno.
+Si el contador global pasa de 100 a 130
+y la tarea demuestra un incremento de 10 hasta 140, aporta 10 parciales.
+Si el último registro está truncado, su JSON es inválido o los inicios de
+turno son ambiguos, ese aporte queda desconocido y se excluye el salto de
+40 de la sesión. Si tras el aumento global se verifica el cierre del turno
+a 140 pero falta la prueba de su incremento, el fallo queda sin cifra.
+Un reintento que llega a 210 desde ese cierre aporta 70.
+Desde la primera tarea, si el turno explícito
+y su cierre están verificados y no hay actividad ajena, el stdout completo
+puede servir de base para medir el siguiente incremento.
+Para caché y razonamiento se combinan lecturas
+compatibles del mismo extremo, incluido un cero explícito.
+Si el fallo a 140 carece de cierre y el nuevo turno identificado solo
+demuestra el paso de 150 a 210, el reintento aporta 60 con cobertura
+`partial`. El tramo de 140 a 150 queda sin atribuir.
+Si el fallo carece de mediciones y el reintento solo acredita el cierre a
+210, ambos consumos quedan desconocidos. Un cierre posterior a 240
+permite atribuir 30 al siguiente intento.
+
+Para Cursor SDK, si solo se verifican eventos distintos por 12 tokens, el
+informe muestra 12 con cobertura `partial`. Un resultado final autenticado de
+20 para el mismo envío lleva el total a 20. La conciliación puede completar
+la cobertura. Cada offset verificado cuenta una vez. Si se repite con otros
+contadores incompatibles o si el total final es inferior a la suma de
+eventos distintos, el informe conserva la cifra anterior y señala el conflicto.
+Dentro de una publicación, un duplicado contradictorio o incompleto excluye
+ese offset. Los demás eventos verificados siguen aportando uso parcial.
+Cuando ambas mediciones incluyen razonamiento, su incremento tampoco puede
+superar el aumento de los tokens de salida. Si un evento omite esa categoría,
+los demás siguen acotando el total posible. Por ejemplo, si un evento acredita
+2 tokens de razonamiento entre 3 de salida y otro solo añade entrada, un
+acumulado con 1 de razonamiento deja el uso de los eventos como `partial`
+con el diagnóstico `conflicting_cursor_usage_evidence`.
+Si el acumulado es inválido, `invalid_cursor_usage_evidence` acompaña a
+los eventos válidos. Repetir el mismo evento de 12 conserva esos 12
+parciales y el diagnóstico. También se conserva el diagnóstico si la
+conciliación solo aporta un acumulado inválido y ningún evento nuevo.
+Si más tarde llega el primer total válido, el informe conserva el
+diagnóstico junto a esa cifra. Si una conciliación recuperada acredita
+20 tokens y su único evento es inválido, el informe muestra 20 parciales
+con el diagnóstico. La ausencia de eventos por sí sola no lo genera.
+Si `get_run()` acredita 20 y `wait()` entrega un total con una categoría
+no numérica, la captura rechaza ese segundo total. Los metadatos
+protegidos conservan el rechazo de cada fuente aunque los contadores
+sanitizados coincidan, incluso cuando un cero entero, un booleano y un
+flotante se igualan en Python. La reconstrucción no reinterpreta el
+candidato rechazado como otra cifra válida. El informe mantiene 20
+parciales con `invalid_cursor_usage_evidence`. Un razonamiento omitido o
+un cero explícito siguen siendo válidos. Un evento de stream con una
+categoría no numérica conserva un rechazo privado antes de omitir el
+valor original, y no aporta su total. Un campo `rejected` del
+proveedor no sustituye ni fabrica esa marca.
+Un checkpoint de 12 y otro evento distinto de
+8 aportan 20 parciales. Un acumulado válido pero incompatible conserva el
+conflicto aunque se publique otra lectura después. Si los acumulados se
+contradicen y ningún evento aporta una cifra verificable, la cobertura
+queda en `unknown` con el diagnóstico de conflicto. Lo mismo ocurre si
+el único offset del journal tiene cifras contradictorias al abortar. Si el worker se detiene
+tras guardar el registro de conciliación, la recuperación conserva los
+diagnósticos acreditados por la evidencia protegida.
+A igual total y con categorías compatibles, el informe conserva los tokens
+de razonamiento verificados aunque la confirmación omita esa categoría.
+Un envío sin cifra queda `unknown`. Un preflight, un bloqueo de preparación
+o una conciliación que acredita que no hubo envío queda `not_applicable`.
+La consulta lee SQLite sin contactar
+al proveedor ni abrir la sesión local.
+
+Si un límite anterior está dañado cuando llega el siguiente intento, la
+contabilidad de ese intento queda pendiente. Tras restaurar la evidencia,
+el scheduler puede conciliarla en un tick posterior sin repetir la inferencia.
+
+Si otro rol o run ya usó la sesión, un nuevo bootstrap acumulativo queda
+fuera de la suma con `codex_unverified_origin`. Esto incluye las identidades
+autenticadas conservadas al migrar y las que esperan publicación estadística.
+Cuando el scheduler permite
+reintentar el primer arranque del implementer por cuota y hay prueba de que
+no hubo sesión ni trabajo, el arranque autenticado siguiente puede partir de cero.
+
+Los informes con solo Codex anterior a la activación indican
+`codex_historical_v1`. Esos valores pueden contener acumulados solapados y
+no sirven como cota inferior. En un alcance con intentos Codex de ambas
+épocas, `codex_historical_excluded` señala que los anteriores quedan como
+desconocidos. El total parcial corregido sí es una cota inferior.
+Los diagnósticos se muestran en texto y en `diagnostics` del JSON.
+
 `scheduler usage-backfill` importa esos hechos históricos. Hace falta exactamente
 un alcance (`--all`, `--run-id` o `--project-name`) y exactamente un modo
 (`--check` o `--apply`). `--check` informa materialización y cobertura sin crear
 tablas, directorios ni progreso. También valida las observaciones
 comprometidas de cada hecho; si falta una fila exigida, no pertenece a ese
 hecho o su contador no coincide, el comando falla sin reparar ni leer
-artefactos. `--apply` migra el ledger existente e importa
+artefactos. Para Codex moderno comprueba también la revisión seleccionada,
+el límite y las huellas de origen con las mismas reglas que `scheduler usage`.
+Si hay observaciones sin selección, la preparación queda incompleta.
+`--apply` migra el ledger existente e importa
 como máximo `--max-attempts` intentos, en lotes de `--batch-size`. El recibo
 de texto, igual que el JSON, incluye `job_id` y `job_status`. `--resume`
-continúa ese identificador y rechaza un alcance o unos límites distintos. No
-borra artefactos, no lanza agentes y no convierte un cursor de trabajo completado
-en permiso para borrar fuentes. Un intento terminal todavía no importado entra
+continúa ese identificador y rechaza un alcance o unos límites distintos.
+Si `--apply` o `--resume` detectan una revisión, un límite de Codex,
+contadores o diagnósticos dañados al procesar un intento, el comando informa
+`usage statistics payload is invalid`. Ese intento queda pendiente y el
+trabajo conserva el progreso anterior. El backfill no borra artefactos,
+no lanza agentes y no convierte un cursor de trabajo completado en permiso
+para borrar fuentes. Un intento terminal todavía no importado entra
 en la cobertura del proveedor como `unknown` y queda contado aparte como deuda
 de materialización. Una deuda de asentamiento no es un desconocido ya asentado
 y deja `remaining` por encima de cero. Un desconocido asentado no bloquea la
@@ -424,6 +568,215 @@ preparación. Una historia materializada puede seguir teniendo cobertura
 hacer esa importación y un respaldo posterior de un solo archivo está en
 [Respaldo de estadísticas SQLite](../operacion/respaldo-estadisticas-sqlite.md).
 Documentarlo no autoriza ejecutarlo sobre el ledger de producción.
+
+`scheduler usage-recalculate --all --check` es una vista previa de solo
+lectura, distinta del backfill. Inventaría proyectos, runs, linajes,
+secuencias, intentos y publishers del ledger existente y propone, por
+intento, qué cifra se puede corregir, qué evidencia falta y qué importes
+deben permanecer separados. `--check` no migra, no escribe, no crea
+directorios y no abre el SDK. Un ledger en esquema 23 sigue siendo
+legible para esa vista previa. `usage-backfill --check` sigue sin
+consultar fuentes para hechos ya comprometidos. Sin
+`--include-codex-rollouts` la vista previa conserva el algoritmo
+`history-recalculate-v1` y no abre árboles de sesión de Codex.
+`--include-codex-rollouts` autoriza la lectura confinada de las
+sesiones autenticadas del ledger para recuperar incrementos
+demostrables, también en fallos y sucesores. Esa propuesta usa
+`history-recalculate-codex-rollouts-v1`. `--apply` exige la misma
+opción y el digest de esa propuesta. `--resume` conserva la selección
+congelada del trabajo. `--revert` no reabre sesiones. El texto y el
+JSON muestran el original, el incremento ya probado, el recuperado,
+los desconocidos y los motivos. Una raíz o un archivo con escritura
+de grupo, un enlace o un prefijo alterado deja el hueco inexplicado
+como cifra y no cambia permisos.
+
+La publicación histórica usa modos exclusivos. `--all --apply
+--expected-digest SHA256` exige la huella de una propuesta apta,
+completa y sin actividad incompatible. En el esquema 24 la huella
+aprobada incluye los contadores nativos y normalizados efectivos,
+también el razonamiento opcional, y las observaciones autenticadas
+de todo el inventario. `--resume JOB_ID` continúa el mismo trabajo
+con los límites congelados. Un apply repetido con
+límites distintos de un trabajo interrumpido se rechaza sin cambiar
+ese trabajo. `--revert REVISION
+--expected-digest SHA256` retira la publicación activa si la huella
+coincide y no aparecieron descendientes dependientes. Los modos no se
+combinan. La migración al esquema 24 es un paso aparte: se ensaya
+sobre una copia, se checkpointa y se aprueba la propuesta de `--check`
+posterior a esa migración. `--apply`, `--resume` y `--revert` admiten
+el pedido en solo lectura y no migran un ledger histórico. Un rechazo
+por esquema, digest, trabajo ausente, actividad incompatible o
+propuesta inválida deja autoridad y `user_version` intactos. Tras la
+admisión, la escritura checkpointa el WAL. Un trabajo candidato nunca
+es fuente pública. Un pedido repetido de la misma propuesta ya
+publicada no crea otra revisión. La huella de `--check` en el esquema
+24 incluye la generación y la revisión de selección vigentes. Tras
+`--revert` esa huella cambia; reutilizar el digest anterior resuelve
+el recibo durable y no republica lo retirado. Un reintento de un
+trabajo ya completado usa el recibo congelado aunque falten fuentes o
+haya actividad posterior independiente, e informa si esa transición
+sigue efectiva. `--resume` reclama el escritor antes de cualquier
+cambio de estado y rechaza límites distintos, un trabajo en
+conflicto, metadata congelada alterada o una propuesta cambiada.
+Un ítem en conflicto deja el trabajo en conflicto terminal y no
+se reanuda. Si la fuente cambia mientras un trabajo aprobado sigue
+interrumpido, un apply de esa misma huella o un `--resume` deja el
+trabajo en conflicto durable. Restaurar los bytes no rehabilita la
+huella anterior: hace falta un `--check` nuevo. Una identidad de
+sesión contradictoria invalida la propuesta y la activación. El
+recibo almacenado se valida contra
+`scheduler-usage-publication-receipt-v1.json`; un recibo de
+publicación con un trabajo no completado es corrupción y no se
+reanuda. El
+`JOB_ID` de un trabajo interrumpido está en el recibo y en
+`scheduler_usage_recalculate_jobs`; los límites congelados son
+`batch_size` y `max_attempts` de esa fila. `--revert` rechaza un
+objetivo obsoleto, ajeno o bloqueado por un descendiente dependiente
+y pide un ensayo nuevo. El texto y el JSON informan `job_id`,
+`job_status`, `revision_id`, las huellas y si la selección quedó
+publicada. Los códigos de salida administrativos son 0 en éxito, 2
+en uso inválido, 4 en validación o esquema y 1 en conflicto,
+ausencia, ocupación o corrupción.
+
+La vista previa usa primero los hechos SQLite autenticados. Un JSONL de
+Codex o un resultado de Cursor solo completa límites cuando el digest de
+origen autorizado y el formato están acreditados. El JSONL histórico de
+Codex sin digest y el resultado Cursor CLI con `inputTokens`,
+`outputTokens`, `cacheReadTokens` y `cacheWriteTokens` quedan como
+candidatos sin verificar, fuera del total corregido. Un resultado CLI
+sin `events_sha256` conserva esa clasificación de candidato y no recibe
+diagnósticos de recuperación SDK. No se aplica por analogía la fórmula
+del SDK. Una fuente ausente no invalida un aporte ya verificado. Un
+digest distinto, un symlink o una ruta no contenida es un conflicto de
+integridad. Los acumulados históricos de Codex no se copian al total
+corregido solo porque el hecho v1 figure completo. El original histórico
+suma las observaciones almacenadas y permanece separado del extremo
+observado, de la contribución corregida y de las exclusiones. La cadena
+causal incluye huecos, fallos y sucesores; un intervalo ambiguo queda
+excluido y la resta se reanuda en el siguiente extremo cierto. Las
+reclamaciones de origen se leen de las identidades autenticadas y de los
+checkpoints SQLite, aunque falten los artefactos del run anterior. Un
+bootstrap posterior que reutiliza esa sesión no se cuenta desde cero.
+Si un predecesor legado se reconstruye después, la vista previa
+reevalúa el sucesor seleccionado, reconstruye diagnósticos y
+exclusiones, y no reescribe la revisión almacenada. El replay histórico
+de Codex honra identidad de hilo, alcance declarado, huecos negativos
+de rollout y el intervalo autenticado solo de rollout. Un alcance mixto
+o no verificado, o un error de contador que descalifica, no se limpia
+con el rollout almacenado. El extremo fusionado de stdout y rollout,
+incluidos los contadores opcionales, queda para los deltas posteriores.
+Cursor exige identidad nativa acreditada, el digest del artefacto de
+observación y la unión de eventos autenticados antes de elegir un
+aporte. Los flags de rechazo de captura, los totales terminales
+validados, las partes de evento y la compatibilidad de razonamiento se
+aplican antes de aceptar metadata sanitizada. Un terminal autenticado compatible de 20 prevalece sobre un prefijo
+de evento 12. Un terminal rechazado o inválido no impide extender
+con offsets de evento disjuntos ya verificados. Un conflicto de Cursor
+conserva los aportes de evento verificados de forma independiente, tanto
+en la reconstrucción directa como en la de reconciliación: 20 cuando la
+unión independiente sigue acreditada, y 12 cuando solo el primer offset
+permanece cierto. Una evidencia incompleta del primer publisher queda
+parcial con `invalid_cursor_usage_evidence`, aunque falten los hechos
+Cursor. Si la cancelación deja al origen sin envelope de finalización,
+la vista previa reconstruye el journal fijado por la intención de
+reconciliación, también cuando el worker ya publicó un total terminal.
+Un aborto sin hechos con terminal 8 conserva 12 en conflicto; un
+checkpoint contradictorio no inventa 20. Un checkpoint autenticado
+como único aporte no se clasifica `cursor_identity_mismatch`. Los
+`usage_diagnostics` autenticados, incluidos los registros solo de
+conflicto o solo de invalidación, se aplican antes de aceptar una
+publicación posterior. Un aborto posterior no promociona 20 sobre un
+conflicto ya establecido. Una observación comprometida ya representa la unión; el replay
+se compara contra esa unión completa y las revisiones posteriores
+compatibles no generan un conflicto falso. Un objeto `usage` inline no
+sustituye contadores autenticados contradictorios. El publisher de un
+hecho Cursor debe coincidir con la procedencia, el origen de
+importación y la observación seleccionada; sustituir otro publisher
+elegible, o un publisher ajeno del mismo run, entra en conflicto. La
+observación seleccionada, Cursor o Codex, autentica el despacho
+lógico, la procedencia de origen disponible y la pareja autorizada
+de ruta y digest del hecho; un despacho, una ruta, un digest o un
+orden de digest contradictorio entra en conflicto aunque falten los
+artefactos. Una observación opcional ausente, o solo el journal
+ausente, tampoco en un publisher de reconciliación, no invalida un
+aporte SQLite ya verificado. Un journal ausente no omite la
+inspección de la observación directa ni de la revisión fijada del
+publisher. La ausencia de metadata o de la observación directa
+tampoco omite la autenticación del journal presente. En un
+publisher de reconciliación, un journal ausente no omite la
+metadata fijada por la observación del publisher. Bytes presentes
+de la observación fijada que no coinciden
+con el digest autorizado entran en conflicto, con o sin hechos; no
+se tratan como ausencia. Un journal o una metadata presente con
+bytes alterados entra en conflicto aunque falten los hechos Cursor
+o falte la fuente hermana. La huella de entrada distingue por fuente
+el digest esperado, la disponibilidad y el digest de los bytes leídos.
+La huella de propuesta incluye la de entrada. Ambas cambian aunque
+la clasificación y los importes se mantengan. Antes de leer el journal
+o la metadata, incluso para calcular huellas, se comprueban contención,
+permisos y tamaño. Un enlace simbólico en el archivo o en sus directorios
+padre, o una ruta no contenida, entra en conflicto. Un exceso de
+tamaño, un padre inaccesible u otro error de lectura deja el
+inventario incompleto. Solo la ausencia genuina sigue el tratamiento
+de fuente ausente. Cambiar los bytes de la observación directa entra
+en conflicto. `provenance_json.cursor_events` presente debe coincidir
+con `source_event_offsets` y el agregado seleccionado; un mapping
+vacío o `null` con offsets no vacíos entra en conflicto y la huella
+de entrada incluye esa evidencia de evento. La omisión histórica del
+miembro sigue admitida. Un total acumulado válido de 20 prevalece
+sobre un prefijo de evento 12 aunque la captura esté incompleta o un
+candidato hermano haya sido rechazado; el recibo queda parcial con
+`invalid_cursor_usage_evidence` cuando aplica. Una obligación
+pendiente de reconciliación autentica el publisher outstanding por
+separado de la observación directa retenida y conserva el original
+con `fit_to_publish=false`. Un registro solo de diagnóstico que fija
+`usage_conflict_metadata_sha256` o `usage_invalid_metadata_sha256`
+exige esos bytes de metadata; alterarlos entra en conflicto con o
+sin hechos. Si falta solo la revisión posterior y permanece la
+observación anterior auténtica, se conserva el prefijo verificado
+sin un conflicto falso, y solo si esa observación anterior coincide
+con el digest de su propia publicación autorizada. Una primera
+observación fijada alterada entra en conflicto. Si la revisión
+posterior está autenticada y la prueba anterior no está disponible,
+se conserva el 20 posterior sin admitir bytes anteriores no
+verificados. Los archivos de observación se leen contenidos, sin
+symlink, como archivo regular, con permisos de usuario y dentro de
+32 KiB, también cuando falta la metadata, falta el journal de origen
+o se recupera una publicación interrumpida; un permiso inseguro
+impide publicar y un exceso de tamaño deja el inventario incompleto.
+La apertura inmutable escapa la ruta absoluta
+del ledger antes de añadir `mode=ro` e `immutable=1`. El guardia WAL
+resuelve el mismo archivo físico que la conexión, también si
+`engine.sqlite3` es un enlace. Un bloqueo de preparación
+autenticado o una interrupción previa al envío confirmada queda
+`not_applicable`; un envío ambiguo permanece `unknown`. El
+checkpoint del run se autentica por digest, objeto de estado e
+identidad `run_id` antes de atribuir proyecto o secuencia. Los
+bindings, fences y digest de envelope o ledger de un hecho y de
+cada observación, incluidas las publicadas por
+reconciliación, deben coincidir con la evidencia de origen aceptada,
+también en esquema 22. Las reclamaciones de origen Codex se cargan solo
+para las sesiones del inventario visitado, y un reclamante anterior de
+otro linaje sigue invalidando el origen aunque su intento quede fuera
+del límite. Un bootstrap Codex sin sesión solo se acepta
+como `codex_no_session_quota` con la prueba autenticada de identidad
+ausente, sin trabajo y con envelope de finalización. `correctable`
+sigue la atribución final: un hueco, un origen reutilizado o una
+discontinuidad no quedan corregibles. La compatibilidad `uncertain`→`cancelled` solo vale para la
+transición autenticada del worker detenido. Los runs idle se
+cuentan por existencia de intentos, no por haberlos visitado. Una deuda
+o un pendiente de liquidación permanece visible aunque sobrevivan
+contadores. El prerrequisito de lectura es una base checkpointed: un WAL
+no vacío detiene la consulta sin abrir SQLite. El recibo de texto y el JSON incluyen la
+versión `history-recalculate-v1` o
+`history-recalculate-codex-rollouts-v1`, las huellas de entrada y de propuesta,
+la revisión base, el resumen, el detalle paginado y si el inventario está
+completo. El texto expone las mismas categorías numéricas, diagnósticos,
+atribución, publishers, exclusiones y subtotales que el JSON, incluidos
+candidatos CLI sin total. Un inventario truncado o un error técnico de
+lectura, también en publishers de reconciliación, no se puede publicar.
+Documentar el comando no autoriza ejecutarlo sobre el ledger de
+producción ni publicar cifras.
 
 ## `scheduler cursor-retry`
 
@@ -826,7 +1179,10 @@ ambiguedad (0 o N matches legacy) no elige por timestamp; usa `--run-id`.
 ai_dev_loop doctor [--repo PATH] [--output text|json]
 ```
 
-Verifica entorno local y, opcionalmente, configuracion de un repositorio objetivo. Es read-only.
+Verifica el entorno local y, opcionalmente, la configuración de un repositorio.
+Si está instalado el SDK de Cursor, `cursor_sdk_version` informa su versión y
+comprueba el mínimo del paquete sin iniciar el bridge ni leer la credencial.
+`cursor_version` corresponde al ejecutable `agent`. Es una consulta de solo lectura.
 
 ## `config validate`
 

@@ -85,7 +85,7 @@ def test_python311_built_extra_bridge_and_base_historical_imports(tmp_path: Path
         metadata_name = next(name for name in archive.namelist() if name.endswith("METADATA"))
         metadata = archive.read(metadata_name).decode("utf-8")
     assert "Provides-Extra: cursor-sdk" in metadata
-    assert "Requires-Dist: cursor-sdk==1.0.37; extra == 'cursor-sdk'" in metadata
+    assert "Requires-Dist: cursor-sdk>=1.1.0; extra == 'cursor-sdk'" in metadata
 
     extra_env = tmp_path / "extra-venv"
     _run([uv, "venv", "--python", python311, str(extra_env)], cwd=tmp_path, env=env)
@@ -152,7 +152,6 @@ credential.write_text("not-a-real-key", encoding="utf-8")
 credential.chmod(0o600)
 selection = CursorSdkSection.model_validate({
     "runtime": "sdk-local",
-    "sdk_version": "1.0.37",
     "model": "offline-health-only",
     "parameters": {"fast": False},
     "credential_ref": "fake-key",
@@ -194,30 +193,30 @@ print(json.dumps(payload, sort_keys=True))
     payload = json.loads(health.stdout)
     python_version = payload.pop("python_version")
     assert python_version.startswith("3.11.")
-    assert payload == {
-        "bridge": {
-            "bridgeVersion": "1.0.0",
-            "capabilities": [
-                "agent.create",
-                "agent.resume",
-                "agent.send",
-                "run.observe",
-                "run.wait",
-                "run.cancel",
-                "agent.management",
-                "cursor.catalog",
-                "artifacts.chunked",
-                "agent.usage",
-            ],
-            "protocolVersion": "sdk.v1",
-        },
-        "adapter_lifecycle": "ok",
-        "external_node": None,
-        "ping": "pong",
-        "sdk_version": "1.0.37",
-    }
+    from ai_dev_loop.integrations.cursor_sdk.adapter import supported_sdk_version
+
+    assert supported_sdk_version(payload["sdk_version"])
+    assert payload["adapter_lifecycle"] == "ok"
+    assert payload["external_node"] is None
+    assert payload["ping"] == "pong"
+    bridge = payload["bridge"]
+    assert bridge["bridgeVersion"]
+    assert bridge["protocolVersion"] == "sdk.v1"
+    assert {
+        "agent.create",
+        "agent.resume",
+        "agent.send",
+        "run.observe",
+        "run.wait",
+        "run.cancel",
+        "agent.management",
+        "cursor.catalog",
+        "artifacts.chunked",
+        "agent.usage",
+    } <= set(bridge["capabilities"])
 
     correction_script = r"""
+import importlib.metadata
 import json
 import struct
 from pathlib import Path
@@ -245,7 +244,7 @@ terminal = {
     "status": "finished",
     "result": "terminal result from public wait",
     "usage": {
-        "inputTokens": 11,
+        "inputTokens": 88,
         "outputTokens": 22,
         "cacheReadTokens": 33,
         "cacheWriteTokens": 44,
@@ -288,7 +287,7 @@ def sdk_proxy(client):
             return client
 
     return SimpleNamespace(
-        __version__="1.0.37",
+        __version__=importlib.metadata.version("cursor-sdk"),
         CursorClient=Launcher,
         LocalAgentOptions=cursor_sdk.LocalAgentOptions,
         LocalAgentStoreConfig=cursor_sdk.LocalAgentStoreConfig,
@@ -303,7 +302,6 @@ def sdk_proxy(client):
 
 def adapter_for(client):
     config = CursorSdkClientConfig(
-        sdk_version="1.0.37",
         workspace=workspace,
         state_root=root / "mock-bridge-state",
         store_root=root / "mock-store",
@@ -364,7 +362,7 @@ def replay_handler(calls):
     return handler
 
 
-# The actual 1.0.37 Run confirms that supports('observe') is false and that
+# The installed Run confirms that supports('observe') is false and that
 # consuming ObserveRun does not mutate the original GetRun snapshot.
 probe_calls = []
 probe_client, probe_http = make_client(replay_handler(probe_calls))
@@ -391,7 +389,7 @@ assert replay.value.run_id == run_id
 assert replay.value.status == "finished"
 assert replay.value.text == "terminal result from public wait"
 assert replay.value.usage == CursorSdkUsage(
-    input_tokens=11,
+    input_tokens=88,
     output_tokens=22,
     cache_read_tokens=33,
     cache_write_tokens=44,

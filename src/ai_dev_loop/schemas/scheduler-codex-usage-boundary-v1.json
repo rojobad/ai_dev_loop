@@ -1,0 +1,528 @@
+{
+  "$defs": {
+    "ProviderNativeUsage": {
+      "additionalProperties": false,
+      "description": "Known provider-native counters; absent optional counters stay unknown.",
+      "properties": {
+        "input_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Input Tokens"
+        },
+        "output_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Output Tokens"
+        },
+        "cache_read_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Read Tokens"
+        },
+        "cache_write_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Write Tokens"
+        },
+        "total_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Total Tokens"
+        },
+        "reasoning_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reasoning Tokens"
+        },
+        "cached_input_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cached Input Tokens"
+        },
+        "cache_write_input_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Write Input Tokens"
+        },
+        "reasoning_output_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reasoning Output Tokens"
+        }
+      },
+      "title": "ProviderNativeUsage",
+      "type": "object"
+    },
+    "RolloutClosure": {
+      "additionalProperties": false,
+      "description": "Explicitly identified task closed without a local counter.",
+      "properties": {
+        "turn_key": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Turn Key",
+          "type": "string"
+        },
+        "prior": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RolloutPrefix"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prefix": {
+          "$ref": "#/$defs/RolloutPrefix"
+        }
+      },
+      "required": [
+        "turn_key",
+        "prior",
+        "prefix"
+      ],
+      "title": "RolloutClosure",
+      "type": "object"
+    },
+    "RolloutInterval": {
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "session_key": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Session Key",
+          "type": "string"
+        },
+        "turn_key": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Turn Key",
+          "type": "string"
+        },
+        "prefix": {
+          "$ref": "#/$defs/RolloutPrefix"
+        },
+        "prior": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RolloutPrefix"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "start": {
+          "title": "Start",
+          "type": "string"
+        },
+        "stop": {
+          "title": "Stop",
+          "type": "string"
+        },
+        "count": {
+          "exclusiveMinimum": 0,
+          "title": "Count",
+          "type": "integer"
+        },
+        "first_local": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderNativeUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "local_increment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderNativeUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "base": {
+          "$ref": "#/$defs/ProviderNativeUsage"
+        },
+        "end": {
+          "$ref": "#/$defs/ProviderNativeUsage"
+        },
+        "complete": {
+          "title": "Complete",
+          "type": "boolean"
+        },
+        "closed_after_gap": {
+          "anyOf": [
+            {
+              "const": true,
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Closed After Gap"
+        }
+      },
+      "required": [
+        "session_key",
+        "turn_key",
+        "prefix",
+        "prior",
+        "start",
+        "stop",
+        "count",
+        "base",
+        "end",
+        "complete"
+      ],
+      "title": "RolloutInterval",
+      "type": "object"
+    },
+    "RolloutPrefix": {
+      "additionalProperties": false,
+      "properties": {
+        "size": {
+          "exclusiveMinimum": 0,
+          "title": "Size",
+          "type": "integer"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "size",
+        "sha256"
+      ],
+      "title": "RolloutPrefix",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "attempt_id": {
+      "title": "Attempt Id",
+      "type": "string"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "dispatch_id": {
+      "title": "Dispatch Id",
+      "type": "string"
+    },
+    "fence": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Fence"
+    },
+    "envelope": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Envelope"
+    },
+    "role": {
+      "enum": [
+        "implementer",
+        "reviewer"
+      ],
+      "title": "Role",
+      "type": "string"
+    },
+    "stage": {
+      "enum": [
+        "initial",
+        "correction",
+        "review"
+      ],
+      "title": "Stage",
+      "type": "string"
+    },
+    "session_key": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Session Key"
+    },
+    "bootstrap": {
+      "title": "Bootstrap",
+      "type": "boolean"
+    },
+    "previous_attempt_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Previous Attempt Id"
+    },
+    "source_digest": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Source Digest"
+    },
+    "fact_digest": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Fact Digest",
+      "type": "string"
+    },
+    "observations": {
+      "items": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "title": "Observations",
+      "type": "array"
+    },
+    "evidence_digests": {
+      "items": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "title": "Evidence Digests",
+      "type": "array"
+    },
+    "ordinal": {
+      "minimum": 0,
+      "title": "Ordinal",
+      "type": "integer"
+    },
+    "scope": {
+      "enum": [
+        "session",
+        "turn",
+        "unverified"
+      ],
+      "title": "Scope",
+      "type": "string"
+    },
+    "rollout": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RolloutInterval"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "launch_digest": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Launch Digest"
+    },
+    "fallback_task": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RolloutClosure"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "fallback_base": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProviderNativeUsage"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "value": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProviderNativeUsage"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "first_snapshot": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProviderNativeUsage"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "closed": {
+      "title": "Closed",
+      "type": "boolean"
+    },
+    "diagnostic": {
+      "anyOf": [
+        {
+          "pattern": "^codex_[a-z_]+$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Diagnostic"
+    }
+  },
+  "required": [
+    "attempt_id",
+    "run_id",
+    "dispatch_id",
+    "fence",
+    "envelope",
+    "role",
+    "stage",
+    "session_key",
+    "bootstrap",
+    "previous_attempt_id",
+    "source_digest",
+    "fact_digest",
+    "observations",
+    "evidence_digests",
+    "ordinal",
+    "scope",
+    "value",
+    "closed"
+  ],
+  "title": "CodexBoundary",
+  "type": "object"
+}

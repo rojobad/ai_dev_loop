@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 from pathlib import Path
 
 from ai_dev_loop.paths import DIR_MODE, ensure_dir, state_dir
@@ -142,27 +143,30 @@ def run_artifact_root(artifact_root: Path, run_id: str) -> Path:
     return artifact_root / RUNS_DIRNAME / safe_run_directory_key(run_id)
 
 
+def _check_readonly_directory(path: Path, label: str) -> None:
+    # Following a dangling link would make it indistinguishable from a missing directory.
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError as exc:
+        raise ValueError(f"{label} missing") from exc
+    if stat.S_ISLNK(mode):
+        raise ValueError(f"{label} must not be a symlink")
+    if not stat.S_ISDIR(mode):
+        raise ValueError(f"{label} must be a directory")
+
+
 def readonly_confined_run_artifact_root(artifact_root: Path, run_id: str) -> Path:
     """Resolve an existing run artifact root for read-only access without mutation.
 
     Validates the artifact root, runs container, and registered run directory exist as
     real directories and rejects symlink components on the path to the run root.
     """
-    if not artifact_root.exists():
-        raise ValueError("artifact root missing")
-    _reject_symlink_component(artifact_root, label="artifact root")
-    if not artifact_root.is_dir():
-        raise ValueError("artifact root must be a directory")
+    _check_readonly_directory(artifact_root, "artifact root")
     artifact_resolved = artifact_root.resolve(strict=False)
-    _reject_symlink_component(artifact_resolved, label="artifact root")
     runs_root = artifact_resolved / RUNS_DIRNAME
-    if not runs_root.is_dir():
-        raise ValueError("runs artifact root missing")
-    _reject_symlink_component(runs_root, label="runs artifact root")
+    _check_readonly_directory(runs_root, "runs artifact root")
     run_root = runs_root / safe_run_directory_key(run_id)
-    if not run_root.is_dir():
-        raise ValueError("run artifact root missing")
-    _reject_symlink_component(run_root, label="run artifact root")
+    _check_readonly_directory(run_root, "run artifact root")
     try:
         run_root.resolve(strict=False).relative_to(runs_root.resolve(strict=False))
     except ValueError as exc:

@@ -1,0 +1,314 @@
+{
+  "$defs": {
+    "ProviderNativeUsage": {
+      "additionalProperties": false,
+      "description": "Known provider-native counters; absent optional counters stay unknown.",
+      "properties": {
+        "cache_read_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Read Tokens"
+        },
+        "cache_write_input_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Write Input Tokens"
+        },
+        "cache_write_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Write Tokens"
+        },
+        "cached_input_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cached Input Tokens"
+        },
+        "input_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Input Tokens"
+        },
+        "output_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Output Tokens"
+        },
+        "reasoning_output_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reasoning Output Tokens"
+        },
+        "reasoning_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reasoning Tokens"
+        },
+        "total_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Total Tokens"
+        }
+      },
+      "title": "ProviderNativeUsage",
+      "type": "object"
+    },
+    "RolloutInterval": {
+      "additionalProperties": false,
+      "properties": {
+        "base": {
+          "$ref": "#/$defs/ProviderNativeUsage"
+        },
+        "closed_after_gap": {
+          "anyOf": [
+            {
+              "const": true,
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Closed After Gap"
+        },
+        "complete": {
+          "title": "Complete",
+          "type": "boolean"
+        },
+        "count": {
+          "exclusiveMinimum": 0,
+          "title": "Count",
+          "type": "integer"
+        },
+        "end": {
+          "$ref": "#/$defs/ProviderNativeUsage"
+        },
+        "first_local": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderNativeUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "local_increment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderNativeUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "prefix": {
+          "$ref": "#/$defs/RolloutPrefix"
+        },
+        "prior": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RolloutPrefix"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "session_key": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Session Key",
+          "type": "string"
+        },
+        "start": {
+          "title": "Start",
+          "type": "string"
+        },
+        "stop": {
+          "title": "Stop",
+          "type": "string"
+        },
+        "turn_key": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Turn Key",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_key",
+        "turn_key",
+        "prefix",
+        "prior",
+        "start",
+        "stop",
+        "count",
+        "base",
+        "end",
+        "complete"
+      ],
+      "title": "RolloutInterval",
+      "type": "object"
+    },
+    "RolloutPrefix": {
+      "additionalProperties": false,
+      "properties": {
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "size": {
+          "exclusiveMinimum": 0,
+          "title": "Size",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "size",
+        "sha256"
+      ],
+      "title": "RolloutPrefix",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Protected cutoff, including a negative observation, for a stopped worker.",
+  "properties": {
+    "launch_digest": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Launch Digest",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "stop": {
+      "title": "Stop",
+      "type": "string"
+    },
+    "usage_rollout": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RolloutInterval"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "usage_rollout_error": {
+      "anyOf": [
+        {
+          "enum": [
+            "codex_rollout_budget",
+            "codex_rollout_unverified",
+            "codex_rollout_global_gap",
+            "codex_rollout_attribution_gap",
+            "codex_rollout_missing",
+            "codex_rollout_unsafe",
+            "codex_rollout_corrupt",
+            "codex_rollout_conflict"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Usage Rollout Error"
+    }
+  },
+  "required": [
+    "launch_digest",
+    "stop"
+  ],
+  "title": "StoppedRolloutV1",
+  "type": "object"
+}

@@ -421,6 +421,7 @@ def test_f02_f04_f05_f06_bindings_debt_receipt_and_historical_import(
     )
     monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_EDIT_PATH", "implemented-by-codex.txt")
     monkeypatch.setenv("FAKE_CODEX_REVIEW_MODE", "no_findings")
+    monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
     monkeypatch.setenv(
         "FAKE_CODEX_IMPLEMENTER_USAGE_SEQUENCE_JSON",
         json.dumps([[_IMPLEMENTER_110, _IMPLEMENTER_50]]),
@@ -1216,6 +1217,17 @@ def _assert_reconcile_provenance(database: Path, run_id: str) -> None:
 
 def _rewind_to_schema_20(database: Path) -> None:
     with sqlite3.connect(database) as conn:
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_receipts")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_recalculate_items")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_recalculate_jobs")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_active")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_items")
+        conn.execute("DROP TABLE IF EXISTS scheduler_usage_publication_versions")
+        conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_active")
+        conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_revisions")
+        conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_boundaries")
+        conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_identities")
+        conn.execute("DROP TABLE IF EXISTS scheduler_codex_usage_legacy")
         conn.execute("DROP TABLE IF EXISTS scheduler_usage_backfill_items")
         conn.execute("DROP TABLE IF EXISTS scheduler_usage_backfill_jobs")
         conn.execute("DROP TABLE IF EXISTS scheduler_usage_observations")

@@ -282,6 +282,7 @@ def _run_codex_review(
     run_id: str,
     *,
     artifact_root: Path,
+    db_path: Path | None = None,
 ) -> dict[str, object]:
     effect_kind = str(evidence["effect_kind"])
     review_iteration = _binding_int(evidence, "review_iteration")
@@ -373,6 +374,7 @@ def _run_codex_review(
     codex_env["AI_DEV_LOOP_REVIEW_PROMPT_WITNESS_ROOT"] = str(run_root)
     codex_env["AI_DEV_LOOP_REVIEW_PROMPT_REL"] = prompt_rel
     codex_env["AI_DEV_LOOP_REVIEW_EVIDENCE_REL"] = evidence_rel
+    usage_start = datetime.now(UTC)
     process = run_process_streaming(
         args,
         cwd=repository_root,
@@ -387,6 +389,7 @@ def _run_codex_review(
         drain_after_limit=True,
         incremental_file_capture=True,
     )
+    usage_stop = datetime.now(UTC)
     # ``--output-last-message`` is written by the Codex child rather than by
     # our atomic writers. Harden it before it can become protected recovery
     # authority or be hashed into the completion outcome.
@@ -453,6 +456,10 @@ def _run_codex_review(
     atomic_write_json(metadata_path, metadata, sensitive=True)
     events_sha256 = sha256_file(events_path) if events_path.is_file() else ""
     usage_capture = capture_codex_usage_safely(
+        invocation=evidence,
+        start=usage_start,
+        stop=usage_stop,
+        session_id=bootstrap_session_id or resume_session_id,
         run_root=run_root,
         run_id=run_id,
         role="reviewer",
@@ -462,7 +469,9 @@ def _run_codex_review(
         source_dispatch_id=str(evidence["dispatch_id"]),
         source_artifact_path=events_rel,
         source_artifact_sha256=events_sha256,
-        capture_complete=not output_truncated,
+        # Only stdout carries the usage JSONL. Keep the combined operational flag.
+        capture_complete=not process.stdout_truncated,
+        db_path=db_path,
     )
 
     outcome: dict[str, object] = {
@@ -518,6 +527,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--launch-nonce", required=True)
     parser.add_argument("--dispatch-id", required=True)
     parser.add_argument("--effect-kind", required=True)
+    parser.add_argument("--db-path")
     args = parser.parse_args(argv)
 
     run_root = run_artifact_root(Path(args.artifact_root), args.run_id)
@@ -560,6 +570,7 @@ def main(argv: list[str] | None = None) -> int:
             run_root,
             args.run_id,
             artifact_root=Path(args.artifact_root),
+            db_path=Path(args.db_path) if args.db_path else None,
         )
         if codex_outcome.get("timed_out"):
             exit_code = 124

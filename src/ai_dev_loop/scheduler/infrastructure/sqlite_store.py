@@ -61,7 +61,7 @@ if TYPE_CHECKING:
         | AwaitingFinalizationSequenceState
     )
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 24
 SEQUENCE_SCHEMA_VERSION = 5
 REVIEW_RETRY_SCHEMA_VERSION = 6
 SEQUENCE_RUN_LINEAGE_SCHEMA_VERSION = 9
@@ -88,6 +88,8 @@ MIGRATION_V19_NAME = "0019_cursor_sdk_retention"
 MIGRATION_V20_NAME = "0020_cursor_sdk_no_progress"
 MIGRATION_V21_NAME = "0021_usage_statistics"
 MIGRATION_V22_NAME = "0022_usage_backfill"
+MIGRATION_V23_NAME = "0023_codex_usage"
+MIGRATION_V24_NAME = "0024_usage_publication"
 SEQUENCE_REVIEW_RECOVERY_SCHEMA_VERSION = 11
 CURSOR_INITIAL_RECOVERY_SCHEMA_VERSION = 12
 CURSOR_SEQUENCE_REPLACEMENT_SCHEMA_VERSION = 13
@@ -98,6 +100,8 @@ CURSOR_SDK_RETENTION_SCHEMA_VERSION = 19
 CURSOR_SDK_NO_PROGRESS_SCHEMA_VERSION = 20
 USAGE_STATISTICS_SCHEMA_VERSION = 21
 USAGE_BACKFILL_SCHEMA_VERSION = 22
+CODEX_USAGE_SCHEMA_VERSION = 23
+USAGE_PUBLICATION_SCHEMA_VERSION = 24
 REQUIRED_TABLES_V18 = frozenset(
     {
         "scheduler_schema_migrations",
@@ -141,9 +145,24 @@ REQUIRED_TABLES_V21 = REQUIRED_TABLES_V20 | {
     "scheduler_usage_attempt_facts",
     "scheduler_usage_observations",
 }
-REQUIRED_TABLES = REQUIRED_TABLES_V21 | {
+REQUIRED_TABLES_V22 = REQUIRED_TABLES_V21 | {
     "scheduler_usage_backfill_jobs",
     "scheduler_usage_backfill_items",
+}
+REQUIRED_TABLES_V23 = REQUIRED_TABLES_V22 | {
+    "scheduler_codex_usage_legacy",
+    "scheduler_codex_usage_identities",
+    "scheduler_codex_usage_boundaries",
+    "scheduler_codex_usage_revisions",
+    "scheduler_codex_usage_active",
+}
+REQUIRED_TABLES = REQUIRED_TABLES_V23 | {
+    "scheduler_usage_publication_versions",
+    "scheduler_usage_publication_items",
+    "scheduler_usage_publication_active",
+    "scheduler_usage_recalculate_jobs",
+    "scheduler_usage_recalculate_items",
+    "scheduler_usage_publication_receipts",
 }
 REQUIRED_TABLES_V17 = REQUIRED_TABLES_V18 - {"scheduler_cursor_sdk_reconciliations"}
 REQUIRED_TABLES_V16 = REQUIRED_TABLES_V17 - {
@@ -208,8 +227,18 @@ REQUIRED_INDEXES_V21 = REQUIRED_INDEXES_V20 | {
     "idx_scheduler_usage_observations_attempt",
     "idx_scheduler_usage_observations_provider_role",
 }
-REQUIRED_INDEXES = REQUIRED_INDEXES_V21 | {
+REQUIRED_INDEXES_V22 = REQUIRED_INDEXES_V21 | {
     "idx_scheduler_usage_backfill_items_status",
+}
+REQUIRED_INDEXES_V23 = REQUIRED_INDEXES_V22 | {
+    "idx_codex_identity_session",
+    "idx_codex_boundary_session",
+    "idx_codex_boundary_previous",
+    "idx_codex_revision_boundary",
+}
+REQUIRED_INDEXES = REQUIRED_INDEXES_V23 | {
+    "idx_usage_publication_items_run",
+    "idx_usage_recalculate_items_status",
 }
 _USAGE_FACT_COLUMNS = (
     "logical_attempt_id",
@@ -241,6 +270,9 @@ _USAGE_FACT_COLUMNS = (
     "updated_at",
 )
 _USAGE_FACT_MUTABLE_COLUMNS = (
+    "publisher_attempt_id",
+    "import_origin",
+    "provenance_json",
     "configured_model",
     "coverage",
     "settlement_status",
@@ -481,6 +513,14 @@ def _migration_v22_sql() -> str:
     return _migration_sql("0022_usage_backfill.sql")
 
 
+def _migration_v23_sql() -> str:
+    return _migration_sql("0023_codex_usage.sql")
+
+
+def _migration_v24_sql() -> str:
+    return _migration_sql("0024_usage_publication.sql")
+
+
 def _split_sql_statements(sql: str) -> list[str]:
     statements: list[str] = []
     for chunk in sql.split(";"):
@@ -541,6 +581,10 @@ def migration_checksum(version: int) -> str:
         return hashlib.sha256(_migration_v21_sql().encode("utf-8")).hexdigest()
     if version == 22:
         return hashlib.sha256(_migration_v22_sql().encode("utf-8")).hexdigest()
+    if version == 23:
+        return hashlib.sha256(_migration_v23_sql().encode("utf-8")).hexdigest()
+    if version == 24:
+        return hashlib.sha256(_migration_v24_sql().encode("utf-8")).hexdigest()
     raise ValueError(f"unsupported migration version {version}")
 
 
@@ -571,9 +615,11 @@ class SqliteSchedulerStore:
         self._migration_fault_hook = migration_fault_hook
         self._apply_database_permissions = apply_database_permissions
         self._read_only = read_only
+        self._immutable = False
         self.usage_artifacts: object | None = None
         self.usage_ingestion_barrier: str | None = None
         self.usage_backfill_barrier: str | None = None
+        self.usage_recalculate_barrier: str | None = None
         self.usage_write_fault: str | None = None
         self._after_commit_callbacks: list[Callable[[], None]] = []
         if bootstrap and not read_only:
@@ -585,6 +631,7 @@ class SqliteSchedulerStore:
         db_path: Path,
         *,
         busy_timeout_ms: int = 5000,
+        immutable: bool = False,
     ) -> SqliteSchedulerStore:
         """Open an existing scheduler database without creating or migrating it."""
 
@@ -610,9 +657,11 @@ class SqliteSchedulerStore:
         store._migration_fault_hook = None
         store._apply_database_permissions = apply_database_permissions
         store._read_only = True
+        store._immutable = immutable
         store.usage_artifacts = None
         store.usage_ingestion_barrier = None
         store.usage_backfill_barrier = None
+        store.usage_recalculate_barrier = None
         store.usage_write_fault = None
         store._after_commit_callbacks = []
         with store._connect() as conn:
@@ -793,6 +842,12 @@ class SqliteSchedulerStore:
                 for migration_version in range(1, USAGE_BACKFILL_SCHEMA_VERSION):
                     self._verify_migration_checksum(conn, migration_version)
                 self._migrate_v21_to_v22(conn)
+            elif version == 22:
+                self._migrate_v22_to_v23(conn)
+            elif version == 23:
+                for migration_version in range(1, CODEX_USAGE_SCHEMA_VERSION + 1):
+                    self._verify_migration_checksum(conn, migration_version)
+                self._migrate_v23_to_v24(conn)
             else:
                 self._verify_current_schema(conn)
             self._apply_database_permissions(self.db_path)
@@ -1378,7 +1433,7 @@ class SqliteSchedulerStore:
 
     def _migrate_v21_to_v22(self, conn: sqlite3.Connection) -> None:
         if self._user_version(conn) >= USAGE_BACKFILL_SCHEMA_VERSION:
-            self._verify_current_schema(conn)
+            self._migrate_v22_to_v23(conn)
             return
         for migration_version in range(1, USAGE_BACKFILL_SCHEMA_VERSION):
             self._verify_migration_checksum(conn, migration_version)
@@ -1401,6 +1456,76 @@ class SqliteSchedulerStore:
                 ),
             )
             conn.execute("PRAGMA user_version = 22")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        self._apply_database_permissions(self.db_path)
+        self._migrate_v22_to_v23(conn)
+
+    def _migrate_v22_to_v23(self, conn: sqlite3.Connection) -> None:
+        if self._user_version(conn) >= USAGE_PUBLICATION_SCHEMA_VERSION:
+            self._verify_current_schema(conn)
+            return
+        if self._user_version(conn) >= CODEX_USAGE_SCHEMA_VERSION:
+            self._migrate_v23_to_v24(conn)
+            return
+        for migration_version in range(1, CODEX_USAGE_SCHEMA_VERSION):
+            self._verify_migration_checksum(conn, migration_version)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            from ai_dev_loop.scheduler.infrastructure.codex_usage import seed_historical_identities
+
+            for statement in _split_sql_statements(_migration_v23_sql()):
+                self._fault_maybe_raise_migration(statement)
+                conn.execute(statement)
+            seed_historical_identities(conn)
+            applied_at = encode_utc_instant(datetime.now(tz=UTC))
+            conn.execute(
+                """
+                INSERT INTO scheduler_schema_migrations(version, name, checksum, applied_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    CODEX_USAGE_SCHEMA_VERSION,
+                    MIGRATION_V23_NAME,
+                    migration_checksum(CODEX_USAGE_SCHEMA_VERSION),
+                    applied_at,
+                ),
+            )
+            conn.execute("PRAGMA user_version = 23")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        self._apply_database_permissions(self.db_path)
+        self._migrate_v23_to_v24(conn)
+
+    def _migrate_v23_to_v24(self, conn: sqlite3.Connection) -> None:
+        if self._user_version(conn) >= USAGE_PUBLICATION_SCHEMA_VERSION:
+            self._verify_current_schema(conn)
+            return
+        for migration_version in range(1, USAGE_PUBLICATION_SCHEMA_VERSION):
+            self._verify_migration_checksum(conn, migration_version)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for statement in _split_sql_statements(_migration_v24_sql()):
+                self._fault_maybe_raise_migration(statement)
+                conn.execute(statement)
+            applied_at = encode_utc_instant(datetime.now(tz=UTC))
+            conn.execute(
+                """
+                INSERT INTO scheduler_schema_migrations(version, name, checksum, applied_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    USAGE_PUBLICATION_SCHEMA_VERSION,
+                    MIGRATION_V24_NAME,
+                    migration_checksum(USAGE_PUBLICATION_SCHEMA_VERSION),
+                    applied_at,
+                ),
+            )
+            conn.execute("PRAGMA user_version = 24")
             conn.commit()
         except Exception:
             conn.rollback()
@@ -1447,6 +1572,12 @@ class SqliteSchedulerStore:
         if target >= SCHEMA_VERSION:
             tables = REQUIRED_TABLES
             indexes = REQUIRED_INDEXES
+        elif target >= CODEX_USAGE_SCHEMA_VERSION:
+            tables = REQUIRED_TABLES_V23
+            indexes = REQUIRED_INDEXES_V23
+        elif target >= USAGE_BACKFILL_SCHEMA_VERSION:
+            tables = REQUIRED_TABLES_V22
+            indexes = REQUIRED_INDEXES_V22
         elif target >= USAGE_STATISTICS_SCHEMA_VERSION:
             tables = REQUIRED_TABLES_V21
             indexes = REQUIRED_INDEXES_V21
@@ -1543,10 +1674,15 @@ class SqliteSchedulerStore:
         )
 
     def schema_supports_usage_backfill(self, conn: sqlite3.Connection) -> bool:
+        return self._user_version(conn) >= USAGE_BACKFILL_SCHEMA_VERSION and self.schema_has_table(
+            conn, "scheduler_usage_backfill_jobs"
+        )
+
+    def schema_supports_usage_publication(self, conn: sqlite3.Connection) -> bool:
         return self._user_version(
             conn
-        ) >= USAGE_BACKFILL_SCHEMA_VERSION and self.schema_has_table(
-            conn, "scheduler_usage_backfill_jobs"
+        ) >= USAGE_PUBLICATION_SCHEMA_VERSION and self.schema_has_table(
+            conn, "scheduler_usage_publication_active"
         )
 
     @staticmethod
@@ -1863,7 +1999,9 @@ class SqliteSchedulerStore:
     def _connect(self) -> Iterator[sqlite3.Connection]:
         try:
             if self._read_only:
-                uri = f"file:{self.db_path.resolve().as_posix()}?mode=ro"
+                uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+                if getattr(self, "_immutable", False):
+                    uri += "&immutable=1"
                 conn = sqlite3.connect(
                     uri,
                     uri=True,
@@ -1942,7 +2080,11 @@ class SqliteSchedulerStore:
         for callback in callbacks:
             try:
                 callback()
-            except Exception:
+            except Exception as exc:
+                from ai_dev_loop.scheduler.application.usage_ingestion import UsageIngestionBarrier
+
+                if isinstance(exc, UsageIngestionBarrier):
+                    raise
                 continue
 
     def schedule_after_commit(self, callback: Callable[[], None]) -> None:
@@ -4979,6 +5121,7 @@ class SqliteSchedulerStore:
         *,
         attempt_id: str,
         now: datetime,
+        stopped_at: datetime | None = None,
     ) -> bool:
         artifacts = self.usage_artifacts
         if (
@@ -5000,6 +5143,7 @@ class SqliteSchedulerStore:
                     conn,
                     attempt_id=attempt_id,
                     now=now,
+                    stopped_at=stopped_at,
                 )
         now_text = encode_utc_instant(now)
         cursor = conn.execute(

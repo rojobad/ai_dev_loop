@@ -7,9 +7,10 @@
 - Python 3.11 o superior para `ai_dev_loop`.
 - `git` instalado en WSL.
 - Codex CLI instalado en WSL como `codex`.
-- Para ejecutar implementaciones Cursor: extra empaquetado
-  `cursor-sdk==1.0.37` y una credencial privada provisionada por separado. El
-  package base basta para consultas históricas y flujos Codex-only.
+- Para ejecutar implementaciones Cursor, instala el extra `cursor-sdk` y
+  provisiona una credencial privada por separado. Se requiere la versión 1.1.0
+  o posterior del SDK y el protocolo `sdk.v1`. El paquete base basta para
+  consultas históricas y flujos Codex-only.
 - Para Codex Desktop en Windows: acceso a la home de Codex Desktop desde WSL, normalmente bajo `/mnt/c/Users/<usuario>/.codex`.
 
 `ai_dev_loop` no modifica Python del sistema. El flujo recomendado usa `uv`.

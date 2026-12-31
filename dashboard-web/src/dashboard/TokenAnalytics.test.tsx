@@ -343,6 +343,40 @@ class AliasTokenSource extends ImmediateDataSource {
 }
 
 describe("T292-04 selected-run consumption", () => {
+  it("retains source diagnostics while scoping historical labels to Codex amounts", async () => {
+    const user = userEvent.setup();
+    const dataSource = new AliasTokenSource();
+    const original = dataSource.tokenUsage.bind(dataSource);
+    vi.spyOn(dataSource, "tokenUsage").mockImplementation(async (requested, runId, signal) => {
+      const result = await original(requested, runId, signal);
+      const mixed = cursorCodexTokenUsage(requested);
+      result.data.rows = mixed.rows;
+      result.data.source = mixed.source;
+      result.data.source.diagnostics = ["codex_historical_v1"];
+      result.data.source.coverage = "partial";
+      for (const row of result.data.rows) row.coverage = "partial";
+      return result;
+    });
+    const props = { coordinator: new RefreshCoordinator(), dataSource, datasetKey: "scope-a", filters, theme: "light" as const };
+    const panel = render(<TokenAnalytics {...props} />);
+    expect((await screen.findByText("255")).parentElement).toHaveTextContent("Historical v1 · partial");
+    await user.click(screen.getByRole("button", { name: "Token models" }));
+    await user.click(screen.getByRole("checkbox", { name: "Cursor · shared" }));
+    await user.keyboard("{Escape}");
+    expect(screen.getByText("140").parentElement).toHaveTextContent("Partial lower bound");
+    await user.click(screen.getByRole("button", { name: "Information about Token Scope" }));
+    expect(screen.getByText(/Usage diagnostics: codex_historical_v1/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    panel.unmount();
+
+    render(<RunTokenConsumption {...props} selectedRun={selectedRun} />);
+    await user.click(await screen.findByText("Precise values"));
+    const cursor = screen.getByRole("heading", { name: /Cursor · shared/ }).closest("article");
+    expect(cursor).toHaveTextContent("Partial lower bound");
+    expect(cursor).not.toHaveTextContent("Historical v1");
+    expect(screen.getByRole("heading", { name: /Codex · shared/ }).closest("article")).toHaveTextContent("Historical v1 · partial");
+  });
+
   it("does not read until a run is selected and replaces that exact run", async () => {
     const user = userEvent.setup();
     const dataSource = new AliasTokenSource();

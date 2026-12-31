@@ -830,6 +830,9 @@ def create_fake_clis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[st
                     "FAKE_CODEX_IMPLEMENTER_MODE" if is_implementer else "FAKE_CODEX_REVIEW_MODE",
                     "success" if is_implementer else "no_findings",
                 )
+            session_ids = os.environ.get(role_session_env + "_SEQUENCE_JSON")
+            if session_ids and "resume" not in args:
+                os.environ["FAKE_CODEX_BOOTSTRAP_SESSION_ID"] = json.loads(session_ids)[counter]
             child_sentinel = os.environ.get(
                 "FAKE_CODEX_IMPLEMENTER_CHILD_STDOUT_SENTINEL"
                 if is_implementer
@@ -846,6 +849,9 @@ def create_fake_clis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[st
             )
             if child_stderr:
                 print(child_stderr, file=sys.stderr, flush=True)
+            role = "IMPLEMENTER" if is_implementer else "REVIEW"
+            if os.environ.get(f"FAKE_CODEX_{{role}}_NOISY_STDERR_INDEX") == str(counter):
+                print("x" * 300_000, file=sys.stderr, flush=True)
             release = os.environ.get(
                 "FAKE_CODEX_IMPLEMENTER_CHILD_RELEASE_FILE"
                 if is_implementer
@@ -1027,11 +1033,11 @@ def create_fake_clis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[st
                     for contribution in contributions:
                         print(
                             json.dumps(
-                                {{"type": "turn.completed", "usage": contribution}}
+                                {{"type": "turn.completed", "usage": contribution, **({{"usage_scope": "turn"}} if os.environ.get("FAKE_CODEX_PER_TURN") else {{}})}}
                             ),
                             flush=True,
                         )
-                sys.exit(0)
+                sys.exit(2 if mode == "fail_after_usage" else 0)
             if mode == "invalid_json":
                 if "resume" not in args:
                     bootstrap_id = os.environ.get(
@@ -1148,9 +1154,11 @@ def create_fake_clis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[st
                 contributions = usage if isinstance(usage, list) else [usage]
                 for contribution in contributions:
                     print(
-                        json.dumps({{"type": "turn.completed", "usage": contribution}}),
+                        json.dumps({{"type": "turn.completed", "usage": contribution, **({{"usage_scope": "turn"}} if os.environ.get("FAKE_CODEX_PER_TURN") else {{}})}}),
                         flush=True,
                     )
+            if os.environ.get("FAKE_CODEX_REVIEW_NOISY_STDOUT_INDEX") == str(counter):
+                print("x" * (9 * 1024 * 1024), flush=True)
             sys.exit(0)
 
         if len(args) >= 2 and args[0] == "app-server" and args[1] == "--stdio":

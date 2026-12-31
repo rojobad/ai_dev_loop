@@ -774,7 +774,6 @@ def test_sdk_capture_is_bounded_and_adapter_redacts_secret_sentinels(
     secret = "synthetic-secret-sentinel"
     sdk_adapter = CursorSdkAdapter(
         CursorSdkClientConfig(
-            sdk_version="1.0.37",
             workspace=repo,
             state_root=tmp_path / "state",
             store_root=tmp_path / "store",

@@ -7,21 +7,27 @@ import re
 import sqlite3
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
-
-from pydantic import ValidationError
 
 from ai_dev_loop.errors import ValidationError as AppValidationError
 from ai_dev_loop.integration_api.process_output_auth import (
     ProcessOutputIntegrityError,
     authenticate_process_attempt,
 )
+from ai_dev_loop.scheduler.application.codex_usage import materialize
 from ai_dev_loop.scheduler.application.contracts import (
     SchedulerEngineError,
     SchedulerEngineErrorKind,
+    usage_statistics_corrupt,
+)
+from ai_dev_loop.scheduler.application.cursor_usage import (
+    confirmed_unsent,
+    direct_unsent,
+    interrupted_sdk_usage,
+    restore_publication,
 )
 from ai_dev_loop.scheduler.application.token_usage_query import (
     _INFERENCE_EFFECTS,
@@ -30,6 +36,8 @@ from ai_dev_loop.scheduler.application.token_usage_query import (
     _historical_codex_observations,
     _load_published_observations,
     _published_contribution_complete,
+    _validated_codex_selection,
+    _validated_fact_payload,
     _validated_observations,
 )
 from ai_dev_loop.scheduler.application.token_usage_query import (
@@ -54,7 +62,11 @@ from ai_dev_loop.scheduler.domain.cursor_contract import (
     RECONCILE_CURSOR_SDK_RUN_EFFECT_KIND,
     RUN_CURSOR_TURN_EFFECT_KIND,
 )
-from ai_dev_loop.scheduler.domain.token_usage import UsageCoverage, UsageObservationV1
+from ai_dev_loop.scheduler.domain.token_usage import (
+    CursorEvidence,
+    UsageCoverage,
+    UsageObservationV1,
+)
 from ai_dev_loop.scheduler.domain.usage_facts import (
     UsageFactPayloadV1,
     UsageSettlement,
@@ -62,12 +74,16 @@ from ai_dev_loop.scheduler.domain.usage_facts import (
     canonical_sha256,
     safe_diagnostic_codes,
 )
+from ai_dev_loop.scheduler.infrastructure.codex_usage import historical, selected
 from ai_dev_loop.scheduler.infrastructure.paths import default_artifact_root, default_engine_db_path
 from ai_dev_loop.scheduler.infrastructure.protected_artifacts import ProtectedArtifactError
 from ai_dev_loop.scheduler.infrastructure.readonly_protected_artifacts import (
     ReadOnlyProtectedArtifactStore,
 )
-from ai_dev_loop.scheduler.infrastructure.sqlite_store import SqliteSchedulerStore
+from ai_dev_loop.scheduler.infrastructure.sqlite_store import (
+    CODEX_USAGE_SCHEMA_VERSION,
+    SqliteSchedulerStore,
+)
 
 _MAX_BOUND = 100_000
 _DEFAULT_BATCH_SIZE = 32
@@ -135,6 +151,10 @@ class UsageBackfillReport:
 class _ReadyImport:
     fact: _FactWrite
     observations: tuple[_ObservationWrite, ...]
+    invocation: dict[str, object]
+    outcome: dict[str, object]
+    evidence: tuple[UsageObservationV1, ...]
+    revisions: tuple[tuple[_FactWrite, _ObservationWrite], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -145,6 +165,7 @@ class _ClassifiedImport:
     diagnostic: str | None
     extra_diagnostics: tuple[str, ...]
     configured_model: str | None
+    unsent_publisher: str | None = None
 
 
 def _valid_bound(value: object) -> bool:
@@ -553,23 +574,58 @@ def _commit_candidate(
             and not isinstance(planned, _ReadyImport)
         ):
             return "skipped_unsettled"
+        modern_codex = (
+            attempt["component"] in ("codex", "codex_implementer")
+            and store._user_version(conn) >= CODEX_USAGE_SCHEMA_VERSION
+            and not historical(conn, attempt_id)
+        )
+        if (
+            modern_codex
+            and not attempt["completion_envelope_sha256"]
+            and existing is None
+            and (
+                attempt["status"] == "uncertain"
+                or (attempt["status"] == "cancelled" and not attempt["ingested"])
+            )
+        ):
+            # Only the worker observer can establish ownership and the cutoff.
+            return "skipped_unsettled"
+        if modern_codex and existing is not None and not attempt["completion_envelope_sha256"]:
+            if existing["settlement_status"] == "pending":
+                return "skipped_unsettled"
+            payload = _validated_fact_payload(existing)
+            if not payload.observation_ids and _validated_codex_selection(
+                conn, attempt, existing, payload, ()
+            ):
+                return "retained"
         if isinstance(planned, _ClassifiedImport):
-            if existing is not None and str(existing["settlement_status"]) in {
-                "settled",
-                "conflict",
-                "debt",
-            }:
+            if modern_codex:
+                selected(conn, attempt_id)
+            if (
+                existing is not None
+                and (
+                    not planned.unsent_publisher
+                    or existing["coverage"] != "unknown"
+                    or _validated_fact_payload(existing).observation_ids
+                )
+                and str(existing["settlement_status"])
+                in {
+                    "settled",
+                    "conflict",
+                    "debt",
+                }
+            ):
                 return "retained"
             _write_classified_without_counters(
                 store,
                 conn,
                 attempt=attempt,
-                publisher_attempt_id=attempt_id,
+                publisher_attempt_id=planned.unsent_publisher or attempt_id,
                 now=now,
                 coverage=planned.coverage,
                 settlement=planned.settlement,
                 diagnostic=planned.diagnostic,
-                import_origin="ingestion",
+                import_origin="reconciliation" if planned.unsent_publisher else "ingestion",
                 configured_model=planned.configured_model,
                 extra_diagnostics=planned.extra_diagnostics,
             )
@@ -581,6 +637,28 @@ def _commit_candidate(
                 observations=planned.observations,
                 now=now,
             )
+            # Replay authenticated publications in ledger order through the
+            # same immutable revision selection used by live ingestion.
+            for fact, observation in planned.revisions:
+                if result == "conflict":
+                    break
+                result = merge_usage_snapshot(
+                    store, conn, fact=fact, observations=(observation,), now=now
+                )
+            # A backfill can win the race with ingestion reconciliation. Install
+            # the authenticated boundary before acknowledging the recovered fact.
+            if modern_codex and result != "conflict":
+                materialize(
+                    conn,
+                    attempt=attempt,
+                    invocation=planned.invocation,
+                    outcome=planned.outcome,
+                    observations=planned.evidence,
+                )
+            if modern_codex:
+                # A recovered pointer can reuse an existing immutable row.
+                # Validate it before committing or advancing this candidate.
+                selected(conn, attempt_id)
             store.acknowledge_classified_usage_facts(conn, now_text=encode_utc_instant(now))
             if result == "conflict":
                 return "conflict"
@@ -611,11 +689,7 @@ def _classify(
         return _failure_classification(str(exc))
     outcome = authenticated.outcome or {}
     invocation = authenticated.invocation
-    if (
-        effect_kind == RUN_CURSOR_TURN_EFFECT_KIND
-        and outcome.get("failure_kind") == "cursor_sdk_preflight_failed"
-        and not outcome.get("native_run_id")
-    ):
+    if effect_kind == RUN_CURSOR_TURN_EFFECT_KIND and direct_unsent(artifacts, invocation, outcome):
         return _ClassifiedImport(
             kind="malformed",
             coverage="not_applicable",
@@ -640,7 +714,11 @@ def _classify(
             configured_model=None,
         )
     diagnostics = list(safe_diagnostic_codes(outcome.get("usage_diagnostics", [])))
-    if any(code.startswith("conflicting_") for code in diagnostics):
+    if any(
+        code.startswith("conflicting_")
+        and not (code == "conflicting_cursor_usage_evidence" and outcome.get("usage_observations"))
+        for code in diagnostics
+    ):
         return _ClassifiedImport(
             kind="malformed",
             coverage="unknown",
@@ -650,7 +728,9 @@ def _classify(
             configured_model=projected.configured_model,
         )
     readonly = artifacts
+    parts = CursorEvidence()
     observations, incomplete = _load_published_observations(
+        event_parts=parts,
         artifacts=readonly,
         publisher=projected,
         publisher_attempt_id=attempt_id,
@@ -685,18 +765,59 @@ def _classify(
         binding_gap = False
         incomplete = set()
         diagnostics = [code for code in diagnostics if code != "usage_observation_integrity_error"]
+    if (
+        projected.provider == "cursor"
+        and not observations
+        and not incomplete
+        and outcome.get("failure_kind")
+        in ("cursor_sdk_worker_lost", "cursor_sdk_native_run_uncertain")
+    ):
+        try:
+            prefix = interrupted_sdk_usage(
+                readonly,
+                invocation,
+                outcome,
+                publisher=attempt_id,
+                source=projected.attempt_id,
+                dispatch=projected.dispatch_id,
+                run_id=projected.run_id,
+                event_parts=parts,
+            )
+            if prefix:
+                observations.append(prefix)
+                historical_complete = prefix.capture_complete
+                diagnostics.append("cursor_usage_journal_recovered")
+        except Exception:
+            diagnostics.append("cursor_usage_checkpoint_invalid")
+    later: list[tuple[UsageObservationV1, CursorEvidence, tuple[str, ...]]] = []
+    if parts.invalid:
+        diagnostics.append("invalid_cursor_usage_evidence")
+    if parts.conflict:
+        diagnostics.append("conflicting_cursor_usage_evidence")
     had_logical_observations = bool(observations)
-    publisher_attempt_id, publisher_capture_complete = _fold_reconcile_publications(
+    publisher_attempt_id, publisher_capture_complete, unsent = _collect_reconcile_publications(
         publishers=publishers,
+        later=later,
+        parts=parts,
         artifacts=readonly,
         projected=projected,
         observations=observations,
         diagnostics=diagnostics,
     )
+    if unsent and not observations and not binding_gap:
+        return _ClassifiedImport(
+            kind="malformed",
+            coverage="not_applicable",
+            settlement="settled",
+            diagnostic=None,
+            extra_diagnostics=(),
+            configured_model=projected.configured_model,
+            unsent_publisher=publisher_attempt_id,
+        )
     if publisher_capture_complete and not had_logical_observations:
         binding_gap = False
         incomplete = set()
-    if not observations and diagnostics:
+    if not observations and diagnostics and not outcome.get("usage_rollout"):
         kind = _source_kind(diagnostics, outcome, artifacts, str(attempt["run_id"]))
         return _ClassifiedImport(
             kind=kind,
@@ -717,7 +838,11 @@ def _classify(
         )
     binding_kind, binding_sha = _binding(attempt)  # type: ignore[arg-type]
     fence = _fence(attempt)  # type: ignore[arg-type]
-    origin = "reconciliation" if publisher_attempt_id is not None else _origin(effect_kind)
+    origin = (
+        "reconciliation"
+        if publisher_attempt_id and publisher_attempt_id != attempt_id
+        else _origin(effect_kind)
+    )
     recorded_publisher = publisher_attempt_id or attempt_id
     writes: list[_ObservationWrite] = []
     for item in observations:
@@ -725,6 +850,7 @@ def _classify(
             writes.append(
                 _observation_write(
                     item,
+                    parts=parts,
                     publisher_attempt_id=recorded_publisher,
                     import_origin=origin,
                     completion_fence_id=fence,
@@ -737,7 +863,7 @@ def _classify(
     contribution_complete = _published_contribution_complete(outcome)
     if contribution_complete is None:
         contribution_complete = historical_complete
-    if publisher_capture_complete and not had_logical_observations:
+    if publisher_capture_complete:
         contribution_complete = True
     if binding_gap:
         diagnostics.append("usage_source_debt")
@@ -747,6 +873,8 @@ def _classify(
         incomplete=bool(incomplete),
     )
     settlement: UsageSettlement = "debt" if binding_gap else "settled"
+    if "conflicting_cursor_usage_evidence" in diagnostics:
+        settlement = "conflict"
     payload = UsageFactPayloadV1(
         logical_attempt_id=attempt_id,
         run_id=str(attempt["run_id"]),
@@ -760,37 +888,81 @@ def _classify(
         diagnostic_codes=tuple(dict.fromkeys(safe_diagnostic_codes(diagnostics))),
         import_origin=origin,
     )
-    return _ReadyImport(
-        fact=_FactWrite(
-            payload=payload,
-            source_paths=tuple(item.source_relative_path for item in writes),
-            source_digests=tuple(item.source_digest for item in writes),
-            publisher_attempt_id=recorded_publisher,
-            source_dispatch_id=str(attempt["dispatch_id"]),
+    fact = _FactWrite(
+        payload=payload,
+        source_paths=tuple(item.source_relative_path for item in writes),
+        source_digests=tuple(item.source_digest for item in writes),
+        publisher_attempt_id=recorded_publisher,
+        source_dispatch_id=str(attempt["dispatch_id"]),
+        completion_fence_id=fence,
+        binding_kind=binding_kind,
+        binding_sha256=binding_sha,
+        import_origin=origin,
+    )
+    revisions: list[tuple[_FactWrite, _ObservationWrite]] = []
+    for publication, evidence, codes in later:
+        publisher_id = publication.publisher_attempt_id
+        write = _observation_write(
+            publication,
+            parts=evidence,
+            publisher_attempt_id=publisher_id,
+            import_origin="reconciliation",
             completion_fence_id=fence,
             binding_kind=binding_kind,
             binding_sha256=binding_sha,
-            import_origin=origin,
-        ),
+        )
+        revision = payload.model_copy(
+            update={
+                "import_origin": "reconciliation",
+                "diagnostic_codes": codes,
+                "settlement_status": "conflict"
+                if "conflicting_cursor_usage_evidence" in codes
+                else "settled",
+                "coverage": "complete" if publication.capture_complete else "partial",
+            }
+        )
+        revisions.append(
+            (
+                replace(
+                    fact,
+                    payload=revision,
+                    source_paths=(write.source_relative_path,),
+                    source_digests=(write.source_digest,),
+                    publisher_attempt_id=publisher_id,
+                    import_origin="reconciliation",
+                ),
+                write,
+            )
+        )
+    return _ReadyImport(
+        fact=fact,
         observations=tuple(writes),
+        invocation=invocation,
+        outcome=outcome,
+        evidence=tuple(observations),
+        revisions=tuple(revisions),
     )
 
 
-def _fold_reconcile_publications(
+def _collect_reconcile_publications(
     *,
+    parts: CursorEvidence,
+    later: list[tuple[UsageObservationV1, CursorEvidence, tuple[str, ...]]],
     publishers: tuple[tuple[_SnapshotRow, _SnapshotRow], ...],
     artifacts: ReadOnlyProtectedArtifactStore,
     projected: _Attempt,
     observations: list[UsageObservationV1],
     diagnostics: list[str],
-) -> tuple[str | None, bool]:
+) -> tuple[str | None, bool, bool]:
     """Import terminal reconciliation publications onto one logical attempt."""
 
-    seen = {item.observation_id for item in observations}
-    seen_keys = {item.native_key for item in observations}
     adopted_publisher: str | None = None
     capture_complete = False
     for publisher_attempt, publisher_effect in publishers:
+        # A confirmed contradiction is sticky in live settlement. Later
+        # publishers cannot replace that history during reconstruction.
+        if "conflicting_cursor_usage_evidence" in diagnostics:
+            break
         publisher_id = str(publisher_attempt["attempt_id"])
         effect_kind = str(publisher_effect["effect_kind"])
         try:
@@ -810,7 +982,54 @@ def _fold_reconcile_publications(
             diagnostics.append("usage_source_missing")
             continue
         outcome = authenticated.outcome or {}
+        if confirmed_unsent(
+            artifacts,
+            authenticated.invocation,
+            outcome,
+            projected.attempt_id,
+            projected.dispatch_id,
+        ):
+            return publisher_id, False, True
+        if not observations and not projected.outcome:
+            try:
+                recovered = interrupted_sdk_usage(
+                    artifacts,
+                    authenticated.invocation,
+                    outcome,
+                    publisher=publisher_id,
+                    source=projected.attempt_id,
+                    dispatch=projected.dispatch_id,
+                    run_id=projected.run_id,
+                    event_parts=parts,
+                )
+                if recovered:
+                    observations.append(recovered)
+                    adopted_publisher = recovered.publisher_attempt_id
+                    capture_complete = recovered.capture_complete
+                    diagnostics.append("cursor_usage_journal_recovered")
+                if parts.invalid:
+                    diagnostics.append("invalid_cursor_usage_evidence")
+                if parts.conflict:
+                    diagnostics.append("conflicting_cursor_usage_evidence")
+                    break
+            except Exception:
+                diagnostics.append("cursor_usage_checkpoint_invalid")
+        if "usage_observations" not in outcome:
+            try:
+                outcome = restore_publication(
+                    artifacts,
+                    authenticated.invocation,
+                    outcome,
+                    source=projected.attempt_id,
+                    dispatch=projected.dispatch_id,
+                    run=projected.run_id,
+                )
+            except Exception:
+                diagnostics.append("cursor_usage_checkpoint_invalid")
+        codes = list(safe_diagnostic_codes(outcome.get("usage_diagnostics", [])))
+        incoming = CursorEvidence()
         loaded, publisher_incomplete = _load_published_observations(
+            event_parts=incoming,
             artifacts=artifacts,
             publisher=projected,
             publisher_attempt_id=publisher_id,
@@ -821,20 +1040,38 @@ def _fold_reconcile_publications(
             attempts={projected.attempt_id: projected},
             diagnostics=diagnostics,
         )
-        added = False
-        for item in loaded:
-            if item.observation_id in seen or item.native_key in seen_keys:
-                continue
-            observations.append(item)
-            seen.add(item.observation_id)
-            seen_keys.add(item.native_key)
-            added = True
-        if not added:
+        # The first numeric publisher supersedes missing-usage notices,
+        # but an earlier authenticated invalid reading remains evidence.
+        if incoming.invalid or parts.invalid or "invalid_cursor_usage_evidence" in diagnostics:
+            codes.append("invalid_cursor_usage_evidence")
+        if incoming.conflict:
+            codes.append("conflicting_cursor_usage_evidence")
+        if not loaded or publisher_incomplete:
+            if "invalid_cursor_usage_evidence" in codes:
+                diagnostics.append("invalid_cursor_usage_evidence")
+            if "conflicting_cursor_usage_evidence" in codes:
+                if later:
+                    item, evidence, prior_codes = later[-1]
+                    later[-1] = (item, evidence, safe_diagnostic_codes([*prior_codes, *codes]))
+                else:
+                    diagnostics.append("conflicting_cursor_usage_evidence")
+                break
             continue
-        adopted_publisher = publisher_id
-        if _published_contribution_complete(outcome) and not publisher_incomplete:
-            capture_complete = True
-    return adopted_publisher, capture_complete
+        if len(loaded) != 1:
+            raise ValueError("ambiguous SDK usage")
+        if observations:
+            later.append((loaded[0], incoming, safe_diagnostic_codes(codes)))
+        else:
+            observations.extend(loaded)
+            parts.events.update(incoming.events)
+            parts.cumulative = incoming.cumulative
+            parts.conflict = incoming.conflict
+            adopted_publisher = publisher_id
+            diagnostics[:] = codes
+            capture_complete = bool(_published_contribution_complete(outcome))
+        if "conflicting_cursor_usage_evidence" in codes:
+            break
+    return adopted_publisher, capture_complete, False
 
 
 def _failure_classification(message: str) -> _ClassifiedImport:
@@ -905,7 +1142,7 @@ def _eligible_rows(conn: sqlite3.Connection, request: UsageBackfillRequest) -> l
     rows = conn.execute(
         f"""
         SELECT attempt.attempt_id, attempt.run_id, attempt.status, attempt.updated_at,
-               attempt.completion_fence_id, attempt.completion_envelope_sha256,
+               attempt.completion_fence_id, attempt.completion_envelope_sha256,attempt.launch_intent_sha256,
                attempt.dispatch_id, effect.effect_payload_sha256
         FROM scheduler_attempts AS attempt
         JOIN scheduler_effects AS effect ON effect.dispatch_id = attempt.dispatch_id
@@ -930,6 +1167,8 @@ def _terminal_reconcile_publishers(
     )
     if reconciliation is None:
         return []
+    # The source and its read workers can share a clock tick. Use the
+    # scheduler's insertion order, independent of their random identifiers.
     rows = conn.execute(
         """
         SELECT attempt.attempt_id
@@ -938,7 +1177,7 @@ def _terminal_reconcile_publishers(
         WHERE effect.effect_kind = ?
           AND json_extract(effect.effect_payload, '$.recovery_key') = ?
           AND attempt.status IN ('completed', 'failed', 'cancelled', 'uncertain')
-        ORDER BY attempt.created_at, attempt.attempt_id
+        ORDER BY attempt.rowid
         """,
         (RECONCILE_CURSOR_SDK_RUN_EFFECT_KIND, str(reconciliation["recovery_key"])),
     ).fetchall()
@@ -1164,7 +1403,7 @@ def _readiness(
                         )
                         inspect_targets.append((dict(attempt), dict(effect), publishers))
                 continue
-            payload = _validated_fact(fact)
+            payload = _validated_fact_payload(fact)
             if payload.settlement_status == "pending":
                 pending_facts += 1
                 diagnostics.append("usage_statistics_pending")
@@ -1172,6 +1411,11 @@ def _readiness(
             if payload.coverage == "not_applicable":
                 materialized += 1
                 continue
+            modern_codex = (
+                payload.provider == "codex"
+                and store._user_version(conn) >= CODEX_USAGE_SCHEMA_VERSION
+                and not historical(conn, attempt_id)
+            )
             loaded = _validated_observations(
                 conn,
                 attempt_id,
@@ -1181,12 +1425,19 @@ def _readiness(
                 provider=payload.provider,
                 role=payload.role,
                 stage=payload.stage,
+                codex_fact=fact if modern_codex else None,
             )
+            selection = (
+                _validated_codex_selection(conn, row, fact, payload, loaded)
+                if modern_codex
+                else None
+            )
+            if modern_codex and selection is None and loaded:
+                unmaterialized += 1
+                diagnostics.append("codex_attribution_missing")
+                continue
             if payload.coverage == "complete" and not loaded:
-                raise SchedulerEngineError(
-                    SchedulerEngineErrorKind.CORRUPTION,
-                    "usage statistics payload is invalid",
-                )
+                raise usage_statistics_corrupt()
             materialized += 1
             codes = set(payload.diagnostic_codes)
             if payload.settlement_status == "debt":
@@ -1202,9 +1453,16 @@ def _readiness(
                 lost += 1
             if "usage_unattributed" in codes:
                 unattributed += 1
-            if payload.coverage == "complete":
+            # A stale selection without its original observations cannot
+            # contribute, just as in the public SQLite projection.
+            coverage = payload.coverage
+            if selection:
+                coverage = selection[1].coverage if loaded or selection[0].rollout else "unknown"
+            if selection and selection[1].diagnostic:
+                diagnostics.append(selection[1].diagnostic)
+            if coverage == "complete":
                 known += 1
-            elif payload.coverage == "partial":
+            elif coverage == "partial":
                 partial += 1
             else:
                 unknown += 1
@@ -1269,19 +1527,6 @@ def _readiness(
         remaining=remaining,
         diagnostics=tuple(sorted(set(safe_diagnostic_codes(diagnostics)))),
     )
-
-
-def _validated_fact(row: sqlite3.Row) -> UsageFactPayloadV1:
-    try:
-        payload = UsageFactPayloadV1.model_validate_json(str(row["fact_payload"]))
-        if canonical_sha256(payload.model_dump(mode="json")) != str(row["payload_sha256"]):
-            raise ValueError("usage fact digest mismatch")
-    except (ValidationError, ValueError, json.JSONDecodeError, TypeError) as exc:
-        raise SchedulerEngineError(
-            SchedulerEngineErrorKind.CORRUPTION,
-            "usage statistics payload is invalid",
-        ) from exc
-    return payload
 
 
 def _count_active(conn: sqlite3.Connection, request: UsageBackfillRequest) -> int:

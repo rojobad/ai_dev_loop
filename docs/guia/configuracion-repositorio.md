@@ -11,7 +11,6 @@ project:
 
 cursor:
   runtime: sdk-local
-  sdk_version: 1.0.37
   model: grok-4.7
   parameters:
     context: 256k
@@ -70,7 +69,7 @@ v1 ya no se admite para trabajo nuevo.
 
 ## Reglas de validación
 
-- config v2 exige `runtime: sdk-local`, `sdk_version: 1.0.37`, modelo,
+- config v2 exige `runtime: sdk-local`, modelo,
   `parameters`, `credential_ref`, `setting_sources` y sandbox explícitos;
 - `project.name` es un slug en minúsculas con guiones opcionales;
 - `parameters.fast` es boolean, no string; context/effort son strings no vacíos;

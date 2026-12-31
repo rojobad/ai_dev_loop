@@ -25,13 +25,13 @@ from tests.unit.scheduler.helpers import sample_submitted_state  # noqa: E402
 from tests.unit.scheduler.test_phase20_3_checkpoint_concurrency import (  # noqa: E402
     _frozen_sequence_entry,
 )
+from token_fixture import FixtureTokenDashboard  # noqa: E402
 
 from ai_dev_loop.dashboard.adapters.http import (  # noqa: E402
     DashboardHttpDispatcher,
     default_http_service_factories,
 )
 from ai_dev_loop.dashboard.server import DashboardServer  # noqa: E402
-from token_fixture import FixtureTokenDashboard  # noqa: E402
 from ai_dev_loop.integration_api.errors import IntegrationApiError  # noqa: E402
 from ai_dev_loop.integration_api.models import (  # noqa: E402
     IntegrationCodexCapacityData,

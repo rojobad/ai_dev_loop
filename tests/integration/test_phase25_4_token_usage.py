@@ -295,7 +295,7 @@ def test_u01_real_cursor_sdk_terminal_usage_is_published_once(
         "FAKE_CURSOR_SDK_USAGE_JSON",
         json.dumps(
             {
-                "input_tokens": 4820,
+                "input_tokens": 7380,
                 "output_tokens": 139,
                 "cache_read_tokens": 2560,
                 "cache_write_tokens": 0,
@@ -560,7 +560,7 @@ def test_f05_stream_usage_survives_interruption_and_reconciliation_once(
 ) -> None:
     del fake_clis
     usage = {
-        "input_tokens": 4820,
+        "input_tokens": 7380,
         "output_tokens": 139,
         "cache_read_tokens": 2560,
         "cache_write_tokens": 0,
@@ -591,7 +591,7 @@ def test_f05_stream_usage_survives_interruption_and_reconciliation_once(
     cursor = next(item for item in report.direct.breakdowns if item.provider == "cursor")
     assert cursor.known_total_tokens == 7519
     assert cursor.inference_attempts == 1
-    assert cursor.partial_attempts == 1
+    assert cursor.known_attempts == 1
     observation_paths = list((artifacts_root / "runs").rglob("usage/observations/*/*.json"))
     assert len(observation_paths) == 1
     observation = json.loads(observation_paths[0].read_text(encoding="utf-8"))
@@ -716,6 +716,11 @@ def test_f05_deadline_usage_stays_bound_and_counted_once_after_reconciliation(
     assert dashboard["tokenUsage"]["direct"]["knownTotalTokens"] == 110
     assert dashboard["tokenUsage"]["direct"]["coverage"] == "partial"
 
+    with store.begin_read() as conn:
+        original = conn.execute(
+            "SELECT * FROM scheduler_usage_observations WHERE provider='cursor'"
+        ).fetchone()
+        assert original["availability"] == "partial"
     completed = _tick_until_kind(tick, store, run_id, "completed", limit=160)
     assert completed.kind == "completed"  # type: ignore[attr-defined]
     final = TokenUsageReadService(
@@ -725,11 +730,35 @@ def test_f05_deadline_usage_stays_bound_and_counted_once_after_reconciliation(
         assert scope.known_total_tokens == 110
         final_cursor = next(item for item in scope.breakdowns if item.provider == "cursor")
         assert final_cursor.inference_attempts == 1
-        assert final_cursor.partial_attempts == 1
-        assert final_cursor.coverage == "partial"
+        assert final_cursor.known_attempts == 1
+        assert final_cursor.coverage == "complete"
     observations = list((artifacts_root / "runs").rglob("usage/observations/*/*.json"))
     assert len(observations) == 1
     with store.begin_read() as conn:
+        retained, effective = conn.execute(
+            "SELECT * FROM scheduler_usage_observations WHERE provider='cursor' ORDER BY rowid"
+        ).fetchall()
+        assert dict(retained) == dict(original)
+        assert effective["availability"] == "known"
+        fact = conn.execute(
+            "SELECT * FROM scheduler_usage_attempt_facts WHERE provider='cursor'"
+        ).fetchone()
+        payload = json.loads(fact["fact_payload"])
+        provenance = json.loads(fact["provenance_json"])
+        assert payload["observation_ids"] == [effective["observation_id"]]
+        assert fact["import_origin"] == payload["import_origin"] == "reconciliation"
+        assert (
+            fact["publisher_attempt_id"]
+            == effective["publisher_attempt_id"]
+            != original["publisher_attempt_id"]
+        )
+        assert provenance["publisher_attempt_id"] == fact["publisher_attempt_id"]
+        assert provenance["source_digests"] == [effective["source_digest"]]
+        for item in (retained, effective):
+            source = tick.artifacts.read_verified_bytes(
+                run_id, item["source_relative_path"], expected_sha256=item["source_digest"]
+            )
+            assert json.loads(source)["native_run_id"] == original["native_key"]
         reconciliation_attempts = conn.execute(
             """
             SELECT COUNT(*) FROM scheduler_attempts AS attempt
@@ -843,8 +872,8 @@ def test_f05_repeated_deadline_during_close_preserves_authenticated_usage(
         assert scope.known_total_tokens == 110
         cursor = next(item for item in scope.breakdowns if item.provider == "cursor")
         assert cursor.inference_attempts == 1
-        assert cursor.partial_attempts == 1
-        assert cursor.coverage == "partial"
+        assert cursor.known_attempts == 1
+        assert cursor.coverage == "complete"
     observations = list((artifacts_root / "runs").rglob("usage/observations/*/*.json"))
     assert len(observations) == 1
     with store.begin_read() as conn:
@@ -1358,6 +1387,7 @@ def test_f04_missing_published_codex_turn_is_recovered_across_public_reads(
     scheduler_paths: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
     monkeypatch.setenv(
         "FAKE_CODEX_IMPLEMENTER_USAGE_SEQUENCE_JSON",
         json.dumps(
@@ -1483,6 +1513,7 @@ def test_u02_both_codex_corrections_reviews_and_interrupted_attempt_are_attribut
     scheduler_paths: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
     monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_EDIT_PATH", "usage-corrections.txt")
     monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_SEQUENCE", "success,success,success")
     monkeypatch.setenv("FAKE_CODEX_REVIEW_SEQUENCE", "findings,findings,usage_limit")
@@ -1558,6 +1589,9 @@ def test_u02_codex_recovery_successor_includes_authenticated_ancestor_once(
     start_run(source_id, db_path=scheduler_paths["db_path"])
     _run_until(_tick(git_repo, scheduler_paths), source_id, "completed")
     subprocess.run(["git", "commit", "-qm", "accepted source"], cwd=git_repo, check=True)
+    # This fixture creates two independent bootstraps before linking the runs.
+    monkeypatch.setenv("FAKE_CODEX_IMPLEMENTER_SESSION_ID", "019def00-0000-0000-0000-0000000000cc")
+    monkeypatch.setenv("FAKE_CODEX_REVIEWER_SESSION_ID", "019def00-0000-0000-0000-0000000000dd")
     successor_id = _submit(
         git_repo,
         scheduler_paths,
@@ -1694,6 +1728,7 @@ def test_f06_adopted_sequence_replacement_and_shared_ancestry_count_once(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("FAKE_CODEX_PER_TURN", "1")
     unrelated_repo = tmp_path / "unrelated-repo"
     shutil.copytree(git_repo, unrelated_repo)
     monkeypatch.setenv(
