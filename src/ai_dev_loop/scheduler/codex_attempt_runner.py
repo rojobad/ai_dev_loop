@@ -282,6 +282,7 @@ def _run_codex_review(
     run_id: str,
     *,
     artifact_root: Path,
+    db_path: Path | None = None,
 ) -> dict[str, object]:
     effect_kind = str(evidence["effect_kind"])
     review_iteration = _binding_int(evidence, "review_iteration")
@@ -470,6 +471,7 @@ def _run_codex_review(
         source_artifact_sha256=events_sha256,
         # Only stdout carries the usage JSONL. Keep the combined operational flag.
         capture_complete=not process.stdout_truncated,
+        db_path=db_path,
     )
 
     outcome: dict[str, object] = {
@@ -525,6 +527,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--launch-nonce", required=True)
     parser.add_argument("--dispatch-id", required=True)
     parser.add_argument("--effect-kind", required=True)
+    parser.add_argument("--db-path")
     args = parser.parse_args(argv)
 
     run_root = run_artifact_root(Path(args.artifact_root), args.run_id)
@@ -567,6 +570,7 @@ def main(argv: list[str] | None = None) -> int:
             run_root,
             args.run_id,
             artifact_root=Path(args.artifact_root),
+            db_path=Path(args.db_path) if args.db_path else None,
         )
         if codex_outcome.get("timed_out"):
             exit_code = 124

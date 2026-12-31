@@ -2609,6 +2609,8 @@ class AttemptService:
                     effect_kind,
                 ]
             )
+            if (codex_attempt or codex_implementer_attempt) and self.store.db_path:
+                argv.extend(["--db-path", str(self.store.db_path)])
         return argv
 
     def _persist_attempt_completion(

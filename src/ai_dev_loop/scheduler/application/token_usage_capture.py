@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -25,10 +26,13 @@ from ai_dev_loop.scheduler.domain.token_usage import (
     usage_observation_id,
     usage_observation_rel,
 )
+from ai_dev_loop.scheduler.infrastructure.codex_usage import floor_before_attempt
+from ai_dev_loop.scheduler.infrastructure.paths import DEFAULT_DB_FILENAME
 from ai_dev_loop.scheduler.infrastructure.protected_artifacts import (
     ProtectedArtifactError,
     ProtectedArtifactStore,
 )
+from ai_dev_loop.scheduler.infrastructure.sqlite_store import CODEX_USAGE_SCHEMA_VERSION
 
 MAX_USAGE_OBSERVATION_BYTES = 32 * 1024
 MAX_USAGE_DIAGNOSTIC_BYTES = 4 * 1024
@@ -76,6 +80,62 @@ def _artifact_root_from_run_root(run_root: Path) -> Path:
     if run_root.parent.name != "runs":
         raise ValueError("run_root is not below the scheduler runs artifact directory")
     return run_root.parent.parent
+
+
+def _ledger_path(state_root: Path, db_path: Path | None = None) -> Path | None:
+    """Return only an authenticated ledger path. Never glob or follow substitutes."""
+    candidate = Path(db_path) if db_path is not None else state_root / DEFAULT_DB_FILENAME
+    try:
+        if candidate.is_symlink() or not candidate.is_file():
+            return None
+        resolved = candidate.resolve()
+        if db_path is None:
+            resolved.relative_to(state_root.resolve())
+    except (OSError, ValueError):
+        return None
+    return resolved
+
+
+def _authenticated_ledger(conn: sqlite3.Connection, attempt_id: str) -> bool:
+    version = conn.execute("PRAGMA user_version").fetchone()
+    if not version or int(version[0]) < CODEX_USAGE_SCHEMA_VERSION:
+        return False
+    tables = {
+        str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    required = {
+        "scheduler_attempts",
+        "scheduler_codex_usage_active",
+        "scheduler_codex_usage_boundaries",
+        "scheduler_codex_usage_revisions",
+    }
+    if not required <= tables:
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM scheduler_attempts WHERE attempt_id=?", (attempt_id,)
+    ).fetchone()
+    return row is not None
+
+
+def _published_floor(
+    run_root: Path, attempt_id: str, db_path: Path | None = None
+) -> tuple[ProviderNativeUsage | None, ProviderNativeUsage | None, ProviderNativeUsage | None]:
+    """Read the authenticated predecessor floor without migrating the ledger."""
+    ledger = _ledger_path(_artifact_root_from_run_root(run_root).parent, db_path)
+    if ledger is None:
+        return None, None, None
+    try:
+        conn = sqlite3.connect(f"{ledger.as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None, None, None
+    try:
+        if not _authenticated_ledger(conn, attempt_id):
+            return None, None, None
+        return floor_before_attempt(conn, attempt_id)
+    except Exception:
+        return None, None, None
+    finally:
+        conn.close()
 
 
 def _publish_diagnostic(
@@ -456,6 +516,7 @@ def capture_codex_usage_safely(
     invocation: dict[str, object] | None = None,
     start: datetime | None = None,
     stop: datetime | None = None,
+    db_path: Path | None = None,
 ) -> UsageCaptureResult:
     bindings: list[dict[str, str]] = []
     diagnostics: list[str] = []
@@ -571,6 +632,7 @@ def capture_codex_usage_safely(
                     code=f"codex_usage_publication_failed_turn_{ordinal}",
                 )
             )
+    floor, origin, stdout_close = _published_floor(run_root, scheduler_attempt_id, db_path=db_path)
     return UsageCaptureResult(
         bindings=tuple(bindings),
         diagnostics=tuple(diagnostics),
@@ -582,9 +644,12 @@ def capture_codex_usage_safely(
             turn=next(iter(turns), None) if len(turns) == 1 else None,
             ambiguous_turn=started > 1 or len(turns) > 1,
             has_stdout=bool(valid),
-            stdout_endpoint=valid[-1][1] if valid else None,
+            stdout_endpoint=valid[-1][1] if valid and scopes == {"session"} else None,
+            floor=floor if isinstance(floor, ProviderNativeUsage) else None,
+            origin=origin if isinstance(origin, ProviderNativeUsage) else None,
+            stdout_close=stdout_close if isinstance(stdout_close, ProviderNativeUsage) else None,
         )
-        if invocation and identity_ok and scopes <= {"session"}
+        if invocation and identity_ok and scopes <= {"session", "turn"}
         else {},
         codex_scope=next(iter(scopes)) if len(scopes) == 1 else "unverified",
         session_key=session_key(session_id) if identity_ok and session_id else None,

@@ -53,6 +53,11 @@ from ai_dev_loop.scheduler.application.token_usage_query import (
     configured_model_from_invocation,
 )
 from ai_dev_loop.scheduler.application.usage_ingestion import _binding, _fence, _ledger_binding
+from ai_dev_loop.scheduler.domain.codex_attribution import (
+    ChainState,
+    copy_chain_state,
+    observe_chain_point,
+)
 from ai_dev_loop.scheduler.domain.codex_contract import (
     BOOTSTRAP_CODEX_IMPLEMENTER_EFFECT_KIND,
     BOOTSTRAP_CODEX_REVIEW_EFFECT_KIND,
@@ -2574,7 +2579,7 @@ def _agree_rollout_stdout(
     draft: _Draft, invocation: dict[str, object], outcome: dict[str, object]
 ) -> None:
     raw = outcome.get("usage_rollout")
-    if not isinstance(raw, dict) or draft.endpoint is None:
+    if not isinstance(raw, dict) or draft.endpoint is None or draft.scope == "turn":
         return
     try:
         rollout = RolloutInterval.model_validate(raw)
@@ -2625,6 +2630,10 @@ def _attach_stored_rollout_diagnostic(
 ) -> None:
     outcome, _invocation = _authenticate(artifacts, row, draft)
     if outcome is None:
+        return
+    # Turn stdout is an independent increment. A session rollout endpoint
+    # cannot contradict that amount or veto a proven turn contribution.
+    if draft.scope == "turn" and draft.original.total_tokens is not None:
         return
     error = public_rollout_error(outcome.get("usage_rollout_error"))
     if error is None:
@@ -3030,6 +3039,58 @@ def _finalize_recovered_amounts(drafts: list[_Draft], proven_map: dict[str, Usag
             item.diagnostics.append("codex_rollout_recovered")
 
 
+def _draft_chain_state(
+    item: _Draft,
+    carried: dict[str, ChainState] | None = None,
+) -> ChainState | None:
+    if carried is None or not item.previous_attempt_id:
+        return None
+    return carried.get(item.previous_attempt_id)
+
+
+def _draft_chain_floor(
+    item: _Draft,
+    bounds: dict[str, CodexBoundary],
+    carried: dict[str, ChainState] | None = None,
+) -> ProviderNativeUsage | None:
+    del bounds
+    state = _draft_chain_state(item, carried)
+    return None if state is None else state.floor
+
+
+def _draft_chain_complements(
+    item: _Draft,
+    carried: dict[str, ChainState] | None = None,
+) -> dict[str, int] | None:
+    state = _draft_chain_state(item, carried)
+    return None if state is None else state.complements
+
+
+def _remember_draft_chain(
+    item: _Draft,
+    bound: CodexBoundary | None,
+    revision: CodexRevision | None,
+    carried: dict[str, ChainState],
+) -> None:
+    previous = carried.get(item.previous_attempt_id) if item.previous_attempt_id else None
+    state = copy_chain_state(previous) if previous is not None else ChainState()
+    if bound is not None:
+        observe_chain_point(
+            state,
+            scope=bound.scope,
+            observations=bound.observations,
+            value=bound.value,
+            rollout_end=bound.rollout.end if bound.rollout is not None else None,
+            contribution=(
+                revision.contribution.native
+                if revision is not None and revision.contribution is not None
+                else None
+            ),
+            closed=bound.closed,
+        )
+    carried[item.attempt_id] = state
+
+
 def _apply_codex_session_deltas(
     drafts: list[_Draft],
     origin_claims: dict[str, list[tuple[int, str, str | None]]],
@@ -3046,7 +3107,43 @@ def _apply_codex_session_deltas(
     bounds: dict[str, CodexBoundary] = {}
     revisions: dict[str, CodexRevision] = {}
     claimed: dict[str, str] = {}
+    carried: dict[str, ChainState] = {}
     for item in items:
+        try:
+            _apply_one_codex_session_delta(
+                item,
+                items=items,
+                by_attempt=by_attempt,
+                bounds=bounds,
+                revisions=revisions,
+                claimed=claimed,
+                origin_claims=origin_claims,
+                recover_rollouts=recover_rollouts,
+                carried=carried,
+            )
+        finally:
+            _remember_draft_chain(
+                item,
+                bounds.get(item.attempt_id) or item.bound,
+                revisions.get(item.attempt_id) or item.revision,
+                carried,
+            )
+
+
+def _apply_one_codex_session_delta(
+    item: _Draft,
+    *,
+    items: list[_Draft],
+    by_attempt: dict[str, _Draft],
+    bounds: dict[str, CodexBoundary],
+    revisions: dict[str, CodexRevision],
+    claimed: dict[str, str],
+    origin_claims: dict[str, list[tuple[int, str, str | None]]],
+    recover_rollouts: bool,
+    carried: dict[str, ChainState],
+) -> None:
+    del items
+    if True:
         if item.session:
             earlier = [
                 (attempt_id, lineage)
@@ -3091,22 +3188,28 @@ def _apply_codex_session_deltas(
                         previous,
                         previous_revision,
                         reused_origin=item.reused_origin,
+                        floor=_draft_chain_floor(item, bounds, carried)
+                        if recover_rollouts
+                        else None,
+                        complements=_draft_chain_complements(item, carried)
+                        if recover_rollouts
+                        else None,
                     )
                     bounds[item.attempt_id] = item.bound
                     revisions[item.attempt_id] = revision
                     item.revision = revision
                     item.revision_digest = revision.digest()
                     _apply_revision_amounts(item, revision)
-                    continue
+                    return
                 bounds[item.attempt_id] = item.bound
                 revisions[item.attempt_id] = item.revision
-                continue
+                return
             if item.classification in {"conflict", "unverified_candidate", "not_applicable"}:
                 bound = _boundary_from_draft(item, force_gap=True)
                 bounds[item.attempt_id] = bound
                 revisions[item.attempt_id] = attribute(bound, None, None)
                 item.correctable = False
-                continue
+                return
             bound = _boundary_from_draft(item)
             previous = bounds.get(item.previous_attempt_id) if item.previous_attempt_id else None
             previous_revision = (
@@ -3117,6 +3220,8 @@ def _apply_codex_session_deltas(
                 previous,
                 previous_revision,
                 reused_origin=item.reused_origin,
+                floor=_draft_chain_floor(item, bounds, carried),
+                complements=_draft_chain_complements(item, carried),
             )
             bounds[item.attempt_id] = bound
             revisions[item.attempt_id] = revision
@@ -3127,7 +3232,7 @@ def _apply_codex_session_deltas(
             _apply_revision_amounts(item, revision)
             if item.settlement in {"pending", "debt"}:
                 item.classification = "debt"
-            continue
+            return
         stdout_proven = item.original.total_tokens is not None and item.endpoint is not None
         disputed = (
             item.classification == "conflict"
@@ -3219,6 +3324,8 @@ def _apply_codex_session_deltas(
                 previous if preserve_proven_stdout else None,
                 previous_revision if preserve_proven_stdout else None,
                 reused_origin=item.reused_origin,
+                floor=_draft_chain_floor(item, bounds, carried),
+                complements=_draft_chain_complements(item, carried),
             )
             item.bound = bound
             item.revision = revisions[item.attempt_id]
@@ -3234,7 +3341,7 @@ def _apply_codex_session_deltas(
                 item.classification = "conflict"
                 item.corrected = empty_amount()
             item.correctable = False
-            continue
+            return
         if item.from_selection and item.bound is not None and item.revision is not None:
             previous = bounds.get(item.previous_attempt_id) if item.previous_attempt_id else None
             previous_revision = (
@@ -3295,6 +3402,8 @@ def _apply_codex_session_deltas(
                     previous_revision,
                     reused_origin=item.reused_origin,
                     local_increment=item.local_increment,
+                    floor=_draft_chain_floor(item, bounds, carried),
+                    complements=_draft_chain_complements(item, carried),
                 )
                 bounds[item.attempt_id] = bound
                 revisions[item.attempt_id] = revision
@@ -3303,7 +3412,7 @@ def _apply_codex_session_deltas(
                 item.boundary_digest = bound.digest()
                 item.revision_digest = revision.digest()
                 _apply_revision_amounts(item, revision)
-                continue
+                return
             gap = item.revision.contribution is None and item.revision.diagnostic in {
                 "codex_boundary_gap",
                 "codex_missing_boundary",
@@ -3328,6 +3437,8 @@ def _apply_codex_session_deltas(
                     previous,
                     previous_revision,
                     reused_origin=item.reused_origin,
+                    floor=_draft_chain_floor(item, bounds, carried),
+                    complements=_draft_chain_complements(item, carried),
                 )
                 bounds[item.attempt_id] = bound
                 revisions[item.attempt_id] = revision
@@ -3336,16 +3447,16 @@ def _apply_codex_session_deltas(
                 item.boundary_digest = bound.digest()
                 item.revision_digest = revision.digest()
                 _apply_revision_amounts(item, revision)
-                continue
+                return
             bounds[item.attempt_id] = item.bound
             revisions[item.attempt_id] = item.revision
-            continue
+            return
         if item.classification in {"conflict", "unverified_candidate", "not_applicable"}:
             bound = _boundary_from_draft(item, force_gap=True)
             bounds[item.attempt_id] = bound
             revisions[item.attempt_id] = attribute(bound, None, None)
             item.correctable = False
-            continue
+            return
         bound = _boundary_from_draft(item)
         previous = bounds.get(item.previous_attempt_id) if item.previous_attempt_id else None
         previous_revision = (
@@ -3357,6 +3468,8 @@ def _apply_codex_session_deltas(
             previous_revision,
             reused_origin=item.reused_origin,
             local_increment=item.local_increment,
+            floor=_draft_chain_floor(item, bounds, carried),
+            complements=_draft_chain_complements(item, carried),
         )
         bounds[item.attempt_id] = bound
         revisions[item.attempt_id] = revision

@@ -17,6 +17,24 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from ai_dev_loop.scheduler.application.codex_subprocess_env import sanitize_codex_subprocess_env
+from ai_dev_loop.scheduler.domain.codex_attribution import (
+    AttributionGap as DomainAttributionGap,
+)
+from ai_dev_loop.scheduler.domain.codex_attribution import (
+    PointEvidence,
+    SpanConstraint,
+    category_counts,
+    compatible_advance,
+    crossed_floor,
+    increment_fits,
+    independent_suffix,
+    internal_crossing_floor,
+    merge_same_point,
+    revalidate_enriched_point,
+    revalidate_spans,
+    same_point,
+    stronger_floor,
+)
 from ai_dev_loop.scheduler.domain.codex_usage import (
     RolloutClosure,
     RolloutInterval,
@@ -375,6 +393,51 @@ def _checked_difference(
         raise _AttributionGap from exc
 
 
+def _used_origin(
+    interval: RolloutInterval,
+    origin: ProviderNativeUsage | None,
+    retained: ProviderNativeUsage | None,
+) -> ProviderNativeUsage | None:
+    candidate = origin or retained
+    if candidate is None:
+        return None
+    if (
+        interval.base.input_tokens == candidate.input_tokens
+        and interval.base.output_tokens == candidate.output_tokens
+    ):
+        return candidate
+    return retained if retained is not None and retained != candidate else None
+
+
+def _revalidate_enriched_end(
+    interval: RolloutInterval,
+    stdout_endpoint: ProviderNativeUsage,
+    *,
+    last: ProviderNativeUsage | None = None,
+    minima: dict[str, int] | None = None,
+    previous: ProviderNativeUsage | None = None,
+    origin: ProviderNativeUsage | None = None,
+    spans: list[SpanConstraint] | tuple[SpanConstraint, ...] | None = None,
+    visit: object = None,
+    floor: ProviderNativeUsage | None = None,
+) -> ProviderNativeUsage:
+    try:
+        return revalidate_enriched_point(
+            interval.end,
+            stdout_endpoint,
+            base=interval.base,
+            last=last if last is not None else interval.local_increment,
+            minima=minima,
+            previous=previous,
+            origin=origin,
+            spans=spans,
+            visit=visit,
+            floor=floor,
+        )
+    except (DomainAttributionGap, ValueError) as exc:
+        raise ValueError("enriched endpoint contradicts retained constraints") from exc
+
+
 def _checked_snapshot(
     previous: ProviderNativeUsage, current: ProviderNativeUsage
 ) -> ProviderNativeUsage:
@@ -385,24 +448,7 @@ def _checked_snapshot(
 
 
 def _category_counts(usage: ProviderNativeUsage) -> dict[str, int]:
-    """Known categories and their complements must each fit the measured span."""
-    inputs, outputs = usage.input_tokens, usage.output_tokens
-    assert inputs is not None and outputs is not None
-    read, write = usage.cached_input_tokens, usage.cache_write_input_tokens
-    reasoning = usage.reasoning_output_tokens
-    counts = {}
-    if read is not None:
-        counts["read"] = read
-        counts["other_than_read"] = inputs - read
-    if write is not None:
-        counts["write"] = write
-        counts["other_than_write"] = inputs - write
-    if read is not None and write is not None:
-        counts["neither_read_nor_write"] = inputs - read - write
-    if reasoning is not None:
-        counts["reasoning"] = reasoning
-        counts["other_output"] = outputs - reasoning
-    return counts
+    return category_counts(usage)
 
 
 @dataclass
@@ -412,78 +458,45 @@ class _LocalCounter:
     previous: ProviderNativeUsage | None
     last: ProviderNativeUsage | None
     conflict: bool = False
-    _minimum: dict[str, int] = field(default_factory=dict, init=False)
-
-    # Only complementary sparse snapshots can add a new joint cache bound.
-    # Index minima by input/output and compatible reasoning, never by notice.
-    _sparse: dict[tuple[int, int, int | None | str, str], int] = field(
-        default_factory=dict, init=False
-    )
+    _point: PointEvidence | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        if self.last is not None:
-            self._retain_constraints(self.last)
+        # Bind against the absolute end after the reader observes the checkpoint.
+        self._point = None
 
-    def _retain_constraints(self, last: ProviderNativeUsage) -> None:
-        counts = _category_counts(last)
-        if ("read" in counts) != ("write" in counts):
-            inputs, outputs = last.input_tokens, last.output_tokens
-            assert inputs is not None and outputs is not None
-            reason = last.reasoning_output_tokens
-            own, other = ("read", "write") if "read" in counts else ("write", "read")
-            # An omitted reasoning count matches every count. Otherwise only
-            # equal or omitted counts can describe the same increment.
-            for match in ("any",) if reason is None else (None, reason):
-                complement = self._sparse.get((inputs, outputs, match, other))
-                if complement is not None:
-                    remaining = inputs - counts[own] - complement
-                    if remaining >= 0:
-                        counts["neither_read_nor_write"] = max(
-                            remaining, counts.get("neither_read_nor_write", 0)
-                        )
-            for group in (reason, "any"):
-                key = (inputs, outputs, group, own)
-                self._sparse[key] = min(counts[own], self._sparse.get(key, inputs))
-        for name, value in counts.items():
-            self._minimum[name] = max(self._minimum.get(name, 0), value)
+    def bind(self, end: ProviderNativeUsage) -> None:
+        try:
+            self._point = PointEvidence(self.previous, end, self.last)
+            self.last = self._point.last
+            self.conflict = self._point.conflict
+        except DomainAttributionGap as exc:
+            raise _AttributionGap from exc
 
     def repeat(self, end: ProviderNativeUsage, last: ProviderNativeUsage | None) -> None:
-        span = _checked_difference(end, self.previous) if self.previous is not None else end
-        # At an unchanged task origin a positive last usage is the preceding
-        # task's quota notice, even if a measured zero arrived first.
-        if (
-            self.previous is not None
-            and not (span.input_tokens or span.output_tokens)
-            and last is not None
-            and (last.input_tokens or last.output_tokens)
-        ):
-            return
-        if last is not None:
-            _checked_difference(span, last)
-            self._retain_constraints(last)
-        # Revalidate all constraints after either the endpoint or an increment
-        # gains categories. A conflict forbids attribution, not validation.
-        for name, available in _category_counts(span).items():
-            if available < self._minimum.get(name, 0):
-                raise _AttributionGap
-        if self.conflict:
-            return
-        if self.last is None:
-            self.last = last
-            return
-        if last is not None:
-            try:
-                self.last = merge_snapshot(self.last, last)
-            except ValueError:
-                self.conflict = True
-                self.last = None
-                return
-        _checked_difference(span, self.last)
+        try:
+            if self._point is None:
+                self._point = PointEvidence(self.previous, end, self.last)
+            self._point.observe(end, last)
+            self.last = self._point.last
+            self.conflict = self._point.conflict
+        except DomainAttributionGap as exc:
+            raise _AttributionGap from exc
 
     def local_base(self, end: ProviderNativeUsage) -> ProviderNativeUsage | None:
+        if self._point is not None:
+            try:
+                return self._point.local_base()
+            except DomainAttributionGap as exc:
+                raise _AttributionGap from exc
         if self.last is None or not (self.last.input_tokens or self.last.output_tokens):
             return None
         return _checked_difference(end, self.last)
+
+    @property
+    def minima(self) -> dict[str, int]:
+        if self._point is None:
+            return {}
+        return dict(self._point.minima)
 
 
 class _GlobalGap(ValueError):
@@ -494,6 +507,12 @@ class _GlobalGap(ValueError):
 class _CaptureWindow:
     worker_timed: bool
     malformed: bool = False
+    retained_last: ProviderNativeUsage | None = None
+    retained_minima: dict[str, int] = field(default_factory=dict)
+    retained_previous: ProviderNativeUsage | None = None
+    retained_origin: ProviderNativeUsage | None = None
+    retained_floor: ProviderNativeUsage | None = None
+    retained_spans: list[SpanConstraint] = field(default_factory=list)
 
 
 def _interval(
@@ -509,12 +528,16 @@ def _interval(
     confirmed_turn: object,
     confirmed_value: object,
     window: _CaptureWindow,
+    stdout_endpoint: ProviderNativeUsage | None = None,
+    floor: ProviderNativeUsage | None = None,
+    origin: ProviderNativeUsage | None = None,
+    stdout_close: ProviderNativeUsage | None = None,
 ) -> RolloutInterval | tuple[ProviderNativeUsage | None, RolloutClosure | None]:
     active = target = None
     historical = False
     trailing = False
     seen: set[str] = set()
-    before = current = minimum = first_local = None
+    before = current = minimum = first_local = demonstrated = None
     completed = closed = False
     offset = 0
     count = 0
@@ -522,6 +545,18 @@ def _interval(
     counter: _LocalCounter | None = None
     global_update = False
     advanced_after_global = False
+    frozen_target: dict[str, object] | None = None
+    skipping_foreign = False
+    between_gap = False
+    prefix_measured: ProviderNativeUsage | None = None
+    prefix_gap_after_measure = False
+    # An unbound stdout close is a floor. Only an identified successor
+    # can use it to fill a missing counter in the launch prefix.
+    if turn is None and stdout_close is not None:
+        origin = stdout_close = None
+    stdout_close_inherited = False
+    task_floor: ProviderNativeUsage | None = None
+    checkpoints: list[ProviderNativeUsage] = []
     for ordinal, line in enumerate(lines, 1):
         old = prior is not None and offset < prior.size
         offset += len(line)
@@ -590,15 +625,46 @@ def _interval(
             historical = old
             if old:
                 global_update = False
+                between_gap = False
             elif target and closed and count:
                 # Only a fully empty trailing task leaves a unique measured
                 # interval. Never let ambiguity fall back to session stdout.
                 trailing = True
+            elif turn and task != turn and not target:
+                # A foreign task is a gap. A later authenticated local suffix
+                # can still be measured independently.
+                skipping_foreign = True
+                global_update = True
+                between_gap = True
             else:
                 if target or not start <= at <= stop or (turn and turn != task):
                     raise _AttributionGap
                 target = task
                 before = current
+                skipping_foreign = False
+                # A previous task's internal rollback is not a gap between
+                # tasks. Continuity for this task follows the authenticated
+                # close and any unmeasured span after that close.
+                global_update = between_gap
+                advanced_after_global = False
+                between_gap = False
+                task_floor = stronger_floor(demonstrated, floor)
+                window.retained_floor = task_floor
+                window.retained_origin = origin or current
+                # Numeric equality with a prefix measurement is not proof that
+                # the origin is stale. A measured-zero turn keeps the same
+                # totals and remains a complete comparable close.
+                if (
+                    before is None
+                    and origin is not None
+                    and not global_update
+                    and not prefix_gap_after_measure
+                ):
+                    before = origin
+                window.retained_minima = {}
+                window.retained_previous = None
+                window.retained_spans = []
+                checkpoints = []
                 if prior is None and not global_update:
                     before = _usage(
                         dict(
@@ -610,6 +676,18 @@ def _interval(
                             reasoning_output_tokens=0,
                         )
                     )
+        if skipping_foreign:
+            if task is not None and task != active:
+                raise _AttributionGap
+            if event == "token_count" and payload.get("info") is not None:
+                current = _usage(payload["info"]["total_token_usage"])
+                demonstrated = stronger_floor(demonstrated, current)
+            if event in ("task_complete", "turn_aborted"):
+                if task != active:
+                    raise _AttributionGap
+                skipping_foreign = False
+                active = None
+            continue
         if trailing:
             if (
                 not active
@@ -648,9 +726,16 @@ def _interval(
                 delta = _checked_difference(external, baseline)
                 if not (delta.input_tokens or delta.output_tokens):
                     current = _checked_snapshot(baseline, external)
+                    demonstrated = stronger_floor(demonstrated, current)
                     continue
+            if frozen_target is not None:
+                # A counterless target cannot claim a competing advance after
+                # its close. Restoring the frozen task would erase this gap.
+                raise _GlobalGap
             current = external
+            demonstrated = stronger_floor(demonstrated, current)
             global_update = True
+            between_gap = True
             continue
         if task is not None and task != active:
             raise _AttributionGap
@@ -658,6 +743,10 @@ def _interval(
             raise _AttributionGap
         if not old and payload.get("model", model) != model:
             # A foreign task can be identified before its first counter.
+            if turn and active != turn:
+                skipping_foreign = True
+                global_update = True
+                continue
             raise _AttributionGap
         if event in ("task_complete", "turn_aborted"):
             if old and counter is None:
@@ -669,8 +758,48 @@ def _interval(
                     if event == "task_complete" and session_key(active) == confirmed_turn
                     else None
                 )
+                if current is not None:
+                    demonstrated = stronger_floor(demonstrated, current)
+                    prefix_measured = current
+                    prefix_gap_after_measure = False
+                elif stdout_close is not None and not stdout_close_inherited:
+                    baseline = prefix_measured or demonstrated or floor
+                    if baseline is None or same_point(baseline, stdout_close):
+                        current = (
+                            stdout_close
+                            if baseline is None
+                            else _checked_snapshot(baseline, stdout_close)
+                        )
+                    elif compatible_advance(baseline, stdout_close):
+                        current = stdout_close
+                    else:
+                        current = None
+                    if current is not None:
+                        demonstrated = stronger_floor(demonstrated, current)
+                        prefix_measured = current
+                        prefix_gap_after_measure = False
+                        stdout_close_inherited = True
+                    elif prefix_measured is not None:
+                        prefix_gap_after_measure = True
+                elif prefix_measured is not None:
+                    prefix_gap_after_measure = True
             closed = not old
             completed = event == "task_complete"
+            if not old and target == task:
+                frozen_target = {
+                    "counter": counter,
+                    "count": count,
+                    "first_local": first_local,
+                    "before": before,
+                    "current": current,
+                    "minimum": minimum,
+                    "closed": closed,
+                    "completed": completed,
+                    "global_update": global_update,
+                    "advanced_after_global": advanced_after_global,
+                    "task_floor": task_floor,
+                    "checkpoints": tuple(checkpoints),
+                }
             active = None
         elif event == "token_count" and payload.get("info") is not None:
             info = payload["info"]
@@ -681,47 +810,231 @@ def _interval(
                 else None
             )
             previous = current if current is not None else before
+            rolled_back = False
+            advance: ProviderNativeUsage | None = None
+            if previous is not None and same_point(previous, value):
+                try:
+                    value = merge_same_point(previous, value)
+                except DomainAttributionGap as exc:
+                    raise _AttributionGap from exc
+            elif previous is None and demonstrated is not None and same_point(demonstrated, value):
+                try:
+                    value = merge_same_point(demonstrated, value)
+                except DomainAttributionGap as exc:
+                    raise _AttributionGap from exc
+            if previous is None and demonstrated is not None:
+                try:
+                    difference(value, demonstrated)
+                except ValueError:
+                    rolled_back = True
+                    global_update = True
+                    if last is not None:
+                        try:
+                            increment_fits(last, end=value, span=None)
+                        except DomainAttributionGap as exc:
+                            raise _AttributionGap from exc
+                    # Equivalent rollback notices share the demonstrated floor.
+                    # The first last-usage candidate must not define the span.
+                    before = None
+                    previous = None
+            if (
+                not old
+                and previous is None
+                and window.worker_timed
+                and (global_update or prefix_gap_after_measure)
+                and last is not None
+                and (last.input_tokens or last.output_tokens)
+            ):
+                try:
+                    increment_fits(last, end=value, span=None)
+                    local_base = _checked_difference(value, last)
+                except (ValueError, DomainAttributionGap) as exc:
+                    raise _AttributionGap from exc
+                # A last increment that only returns to the demonstrated floor
+                # does not prove the first checkpoint is local to this task.
+                local_inputs = local_base.input_tokens
+                local_outputs = local_base.output_tokens
+                floor_inputs = None if task_floor is None else task_floor.input_tokens
+                floor_outputs = None if task_floor is None else task_floor.output_tokens
+                advances_floor = task_floor is None or (
+                    compatible_advance(task_floor, local_base)
+                    and (
+                        (
+                            local_inputs is not None
+                            and floor_inputs is not None
+                            and local_inputs > floor_inputs
+                        )
+                        or (
+                            local_outputs is not None
+                            and floor_outputs is not None
+                            and local_outputs > floor_outputs
+                        )
+                    )
+                )
+                if advances_floor:
+                    before = local_base
+                    previous = before
             if previous is not None:
-                delta = _checked_difference(value, previous)
-                advanced = bool(delta.input_tokens or delta.output_tokens)
-                if not advanced:
-                    value = _checked_snapshot(previous, value)
-                    if counter is None and last and (last.input_tokens or last.output_tokens):
-                        # A carried quota notice enriches the endpoint without
-                        # measuring the new task or establishing a local base.
+                try:
+                    advance = difference(value, previous)
+                except ValueError:
+                    rolled_back = True
+                    advance = None
+                if rolled_back:
+                    # A later close can still serve the successor. Recovery
+                    # applies the demonstrated floor to this crossing span.
+                    if last is not None:
+                        try:
+                            increment_fits(last, end=value, span=None)
+                        except DomainAttributionGap as exc:
+                            raise _AttributionGap from exc
+                    global_update = True
+                    before = None
+                    previous = None
+                else:
+                    assert advance is not None
+                    advanced = bool(advance.input_tokens or advance.output_tokens)
+                    if not advanced:
+                        value = _checked_snapshot(previous, value)
+                        if counter is None and last and (last.input_tokens or last.output_tokens):
+                            # A carried quota notice enriches the endpoint without
+                            # measuring the new task or establishing a local base.
+                            current = value
+                            demonstrated = stronger_floor(demonstrated, current)
+                            continue
+                    if counter is not None and not advanced:
                         current = value
+                        demonstrated = stronger_floor(demonstrated, current)
+                        counter.repeat(current, last)
+                        for name, needed in counter.minima.items():
+                            window.retained_minima[name] = max(
+                                window.retained_minima.get(name, 0), needed
+                            )
+                        if window.retained_spans:
+                            prior_span = window.retained_spans[-1]
+                            window.retained_spans[-1] = SpanConstraint(
+                                prior_span.start,
+                                current,
+                                dict(counter.minima),
+                                counter.last,
+                            )
+                        if checkpoints:
+                            checkpoints[-1] = current
+                        if not old and count == 1:
+                            first_local = current
+                            # Only a global gap derives the start from last usage.
+                            # A verified task baseline must survive every repeat.
+                            if global_update:
+                                before = counter.local_base(current)
+                            if before is None:
+                                minimum = current
                         continue
-                if counter is not None and not advanced:
-                    current = value
-                    counter.repeat(current, last)
-                    if not old and count == 1:
-                        first_local = current
-                        # Only a global gap derives the start from last usage.
-                        # A verified task baseline must survive every repeat.
-                        if global_update:
-                            before = counter.local_base(current)
-                        if before is None:
-                            minimum = current
-                    continue
-                if global_update and counter is None:
-                    advanced_after_global = advanced
-                    if not last or not (last.input_tokens or last.output_tokens):
-                        before = None
-                    else:
-                        # Only the final increment corroborated by this task is certain.
-                        before = _checked_difference(value, last)
-                if last and advanced:
-                    _checked_difference(delta, last)
+                    if global_update and counter is None:
+                        advanced_after_global = advanced
+                        if not last or not (last.input_tokens or last.output_tokens):
+                            before = None
+                        else:
+                            # Only the final increment corroborated by this task is certain.
+                            before = _checked_difference(value, last)
+                    if last and advanced:
+                        assert advance is not None
+                        try:
+                            _checked_difference(advance, last)
+                            increment_fits(last, end=value, span=advance)
+                        except (ValueError, DomainAttributionGap):
+                            if origin is not None and before == origin:
+                                before = None
+                                previous = None
+                                global_update = True
+                                advanced_after_global = True
+                                window.retained_origin = None
+                            else:
+                                raise _AttributionGap from None
             counter = _LocalCounter(previous, last)
+            counter.bind(value)
+            for name, needed in counter.minima.items():
+                window.retained_minima[name] = max(window.retained_minima.get(name, 0), needed)
+            window.retained_spans.append(
+                SpanConstraint(previous, value, dict(counter.minima), counter.last)
+            )
             if not old:
                 count += 1
+                checkpoints.append(value)
                 if count == 1:
                     first_local = value
                     if before is None:
                         minimum = value
             current = value
+            demonstrated = stronger_floor(demonstrated, current)
+            if old:
+                prefix_measured = current
+                prefix_gap_after_measure = False
     if trailing and active:
         raise _AttributionGap
+    if frozen_target is not None:
+        frozen_counter = frozen_target["counter"]
+        frozen_count = frozen_target["count"]
+        frozen_first = frozen_target["first_local"]
+        frozen_before = frozen_target["before"]
+        frozen_current = frozen_target["current"]
+        frozen_minimum = frozen_target["minimum"]
+        counter = frozen_counter if isinstance(frozen_counter, _LocalCounter) else None
+        count = frozen_count if isinstance(frozen_count, int) else 0
+        first_local = frozen_first if isinstance(frozen_first, ProviderNativeUsage) else None
+        before = frozen_before if isinstance(frozen_before, ProviderNativeUsage) else None
+        current = frozen_current if isinstance(frozen_current, ProviderNativeUsage) else None
+        if current is not None:
+            demonstrated = stronger_floor(demonstrated, current)
+        minimum = frozen_minimum if isinstance(frozen_minimum, ProviderNativeUsage) else None
+        closed = bool(frozen_target["closed"])
+        completed = bool(frozen_target["completed"])
+        global_update = bool(frozen_target["global_update"])
+        advanced_after_global = bool(frozen_target["advanced_after_global"])
+        frozen_floor = frozen_target.get("task_floor")
+        task_floor = frozen_floor if isinstance(frozen_floor, ProviderNativeUsage) else task_floor
+        frozen_points = frozen_target.get("checkpoints")
+        if isinstance(frozen_points, tuple):
+            checkpoints = [
+                point for point in frozen_points if isinstance(point, ProviderNativeUsage)
+            ]
+    crossing = internal_crossing_floor(checkpoints, task_floor)
+    effective_floor = stronger_floor(task_floor, crossing)
+    if crossing is not None or crossed_floor(checkpoints, effective_floor):
+        suffix_base, suffix_count = independent_suffix(checkpoints, effective_floor)
+        if suffix_count >= 2 and suffix_base is not None and current is not None:
+            before = suffix_base
+            first_local = suffix_base
+            count = suffix_count
+            minimum = suffix_base
+            global_update = True
+            advanced_after_global = True
+        elif (
+            closed
+            and completed
+            and current is not None
+            and effective_floor is not None
+            and compatible_advance(effective_floor, current)
+        ):
+            before = None
+            minimum = current
+            first_local = None
+            count = 1
+            global_update = True
+            advanced_after_global = True
+        elif crossing is not None:
+            raise _AttributionGap
+    if counter is not None:
+        window.retained_last = None if counter.conflict else counter.last
+        for name, needed in counter.minima.items():
+            window.retained_minima[name] = max(window.retained_minima.get(name, 0), needed)
+    if len(checkpoints) >= 2:
+        window.retained_previous = checkpoints[-2]
+    if before is None and counter is not None and current is not None and not global_update:
+        derived = counter.local_base(current)
+        # A last increment that returns to the verified zero origin measures
+        # the whole fresh task, including categories carried by that increment.
+        if derived is not None and not (derived.input_tokens or derived.output_tokens):
+            before = derived
     closed_after_gap = closed and completed and (before is None or global_update)
     # Only an advancing, explicitly identified close inside the worker
     # window can anchor the successor after an unmeasured global gap.
@@ -784,7 +1097,7 @@ def _interval(
             if enriched != amount:
                 _checked_difference(current, last)
                 increment = last
-    return RolloutInterval(
+    interval = RolloutInterval(
         local_increment=increment,
         session_key=session_key(sid),
         turn_key=session_key(target),
@@ -799,6 +1112,7 @@ def _interval(
         complete=closed and before is not None and not global_update,
         closed_after_gap=True if closed_after_gap else None,
     )
+    return interval
 
 
 def capture(
@@ -811,6 +1125,10 @@ def capture(
     has_stdout: bool = False,
     ambiguous_turn: bool = False,
     stdout_endpoint: ProviderNativeUsage | None = None,
+    floor: ProviderNativeUsage | None = None,
+    origin: ProviderNativeUsage | None = None,
+    stdout_close: ProviderNativeUsage | None = None,
+    cutoff: RolloutPrefix | None = None,
 ) -> dict[str, object]:
     if not sid:
         return {}
@@ -836,7 +1154,12 @@ def capture(
         end = stop or datetime.now(UTC)
         with ExitStack() as stack:
             fd = _rollout_fd(stack, sid, deadline)
-            prefix = _prefix(fd, deadline, os.fstat(fd).st_size, allow_tail=True)
+            size = os.fstat(fd).st_size
+            if cutoff is not None:
+                if size < cutoff.size or _prefix(fd, deadline, cutoff.size) != cutoff:
+                    return {"usage_rollout_error": "codex_rollout_conflict"}
+                size = cutoff.size
+            prefix = _prefix(fd, deadline, size, allow_tail=True)
             incomplete = os.pread(fd, 1, prefix.size - 1) != b"\n"
             if prior and (prior.size > prefix.size or _prefix(fd, deadline, prior.size) != prior):
                 raise ValueError("unstable launch prefix")
@@ -857,6 +1180,10 @@ def capture(
                     turn=turn,
                     confirmed_turn=invocation.get("usage_closed_turn"),
                     confirmed_value=invocation.get("usage_closed_value"),
+                    stdout_endpoint=stdout_endpoint,
+                    floor=floor,
+                    origin=origin,
+                    stdout_close=stdout_close,
                 )
             except (_AttributionGap, _GlobalGap) as exc:
                 result = None
@@ -865,7 +1192,10 @@ def capture(
                     if isinstance(exc, _GlobalGap)
                     else "codex_rollout_attribution_gap"
                 )
-            _verify_source(stack, sid, deadline, prefix)
+            if cutoff is not None:
+                _verify_frozen_prefix(stack, sid, deadline, prefix)
+            else:
+                _verify_source(stack, sid, deadline, prefix)
         if result is None:
             return {"usage_rollout_error": gap}
         if incomplete or window.malformed:
@@ -878,12 +1208,24 @@ def capture(
                 }
                 return damaged
             if isinstance(result, RolloutInterval) and stdout_endpoint is not None:
-                if not result.complete:
-                    return {"usage_rollout_error": "codex_rollout_attribution_gap"}
                 try:
-                    merge_snapshot(result.end, stdout_endpoint)
+                    _revalidate_enriched_end(
+                        result,
+                        stdout_endpoint,
+                        last=window.retained_last,
+                        minima=window.retained_minima,
+                        previous=window.retained_previous,
+                        origin=_used_origin(result, origin, window.retained_origin),
+                        spans=window.retained_spans,
+                        visit=lambda: _check(deadline),
+                        floor=window.retained_floor,
+                    )
+                except TimeoutError:
+                    return {"usage_rollout_error": "codex_rollout_budget"}
                 except ValueError:
                     return {"usage_rollout_error": "codex_rollout_conflict"}
+                if not result.complete:
+                    return {"usage_rollout_error": "codex_rollout_attribution_gap"}
             if ambiguous_turn:
                 return {"usage_rollout_error": "codex_rollout_unverified"}
             return {"usage_rollout_error": "codex_rollout_corrupt"}
@@ -891,12 +1233,24 @@ def capture(
             if isinstance(result, tuple) and has_stdout and result[0] is not None:
                 return {"usage_rollout_base": result[0].model_dump(mode="json")}
             if isinstance(result, RolloutInterval) and stdout_endpoint is not None:
-                if not result.complete:
-                    return {"usage_rollout_error": "codex_rollout_attribution_gap"}
                 try:
-                    merge_snapshot(result.end, stdout_endpoint)
+                    _revalidate_enriched_end(
+                        result,
+                        stdout_endpoint,
+                        last=window.retained_last,
+                        minima=window.retained_minima,
+                        previous=window.retained_previous,
+                        origin=_used_origin(result, origin, window.retained_origin),
+                        spans=window.retained_spans,
+                        visit=lambda: _check(deadline),
+                        floor=window.retained_floor,
+                    )
+                except TimeoutError:
+                    return {"usage_rollout_error": "codex_rollout_budget"}
                 except ValueError:
                     return {"usage_rollout_error": "codex_rollout_conflict"}
+                if not result.complete:
+                    return {"usage_rollout_error": "codex_rollout_attribution_gap"}
             return {"usage_rollout_error": "codex_rollout_unverified"}
         if isinstance(result, tuple):
             if has_stdout:
@@ -908,6 +1262,36 @@ def capture(
                     evidence["usage_fallback_task"] = closure.model_dump(mode="json")
                 return evidence
             return {"usage_rollout_error": "codex_rollout_unverified"}
+        if stdout_endpoint is not None:
+            try:
+                _revalidate_enriched_end(
+                    result,
+                    stdout_endpoint,
+                    last=window.retained_last,
+                    minima=window.retained_minima,
+                    previous=window.retained_previous,
+                    origin=_used_origin(result, origin, window.retained_origin),
+                    spans=window.retained_spans,
+                    visit=lambda: _check(deadline),
+                    floor=window.retained_floor,
+                )
+            except TimeoutError:
+                return {"usage_rollout_error": "codex_rollout_budget"}
+            except ValueError:
+                return {"usage_rollout_error": "codex_rollout_conflict"}
+        elif window.retained_spans:
+            try:
+                revalidate_spans(
+                    window.retained_spans,
+                    origin=_used_origin(result, origin, window.retained_origin),
+                    endpoint=result.end,
+                    visit=lambda: _check(deadline),
+                    floor=window.retained_floor,
+                )
+            except TimeoutError:
+                return {"usage_rollout_error": "codex_rollout_budget"}
+            except DomainAttributionGap:
+                return {"usage_rollout_error": "codex_rollout_attribution_gap"}
         return {"usage_rollout": result.model_dump(mode="json")}
     except Exception as exc:
         code = classify_rollout_failure(exc)
@@ -933,10 +1317,12 @@ class RecoveredTask:
     last_local: ProviderNativeUsage | None = None
     first_last: ProviderNativeUsage | None = None
     first_last_conflict: bool = False
+    minima: tuple[tuple[str, int], ...] = ()
     local_base: ProviderNativeUsage | None = None
     global_gap: bool = False
     trailing_gap: bool = False
     checkpoints: tuple[ProviderNativeUsage, ...] = ()
+    spans: tuple[SpanConstraint, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -948,6 +1334,54 @@ class FrozenSessionRollout:
     tasks: tuple[RecoveredTask, ...]
     diagnostic: str | None = None
     ambiguous_turns: tuple[str, ...] = ()
+
+
+def turn_id_for_key(sid: str, cutoff: RolloutPrefix, turn_key: str) -> str | None:
+    """Recover the unique raw turn id whose opaque key matches the frozen interval."""
+    deadline = time.monotonic() + _SECONDS
+    try:
+        with ExitStack() as stack:
+            fd = _rollout_fd(stack, sid, deadline)
+            if os.fstat(fd).st_size < cutoff.size or _prefix(fd, deadline, cutoff.size) != cutoff:
+                return None
+            found: str | None = None
+            for line in _lines(fd, cutoff, deadline):
+                try:
+                    record = json.loads(line, object_pairs_hook=_unique)
+                except (ValueError, TypeError, RecursionError):
+                    return None
+                if not isinstance(record, dict):
+                    return None
+                payload = record.get("payload")
+                if (
+                    record.get("type") == "event_msg"
+                    and isinstance(payload, dict)
+                    and payload.get("type") == "task_started"
+                ):
+                    task = payload.get("turn_id")
+                    if isinstance(task, str) and task and session_key(task) == turn_key:
+                        if found is not None and found != task:
+                            return None
+                        found = task
+            return found
+    except Exception:
+        return None
+
+
+def frozen_cutoff_status(sid: str, cutoff: RolloutPrefix) -> str:
+    """Return match, mismatch, or unavailable for an authenticated frozen prefix."""
+    deadline = time.monotonic() + _SECONDS
+    try:
+        with ExitStack() as stack:
+            fd = _rollout_fd(stack, sid, deadline)
+            size = os.fstat(fd).st_size
+            if size < cutoff.size or _prefix(fd, deadline, cutoff.size) != cutoff:
+                return "mismatch"
+            return "match"
+    except FileNotFoundError:
+        return "unavailable"
+    except Exception:
+        return "unavailable"
 
 
 def freeze_authenticated_rollout(
@@ -1161,11 +1595,13 @@ def _parse_recovered_tasks(
                 "end": current,
                 "first_local": None,
                 "last_local": None,
+                "minima": (),
                 "first_last": None,
                 "local_base": None,
                 "measured_at": None,
                 "global_gap": global_gap,
                 "ambiguous_gap": ambiguous_gap,
+                "spans": [],
             }
             global_gap = False
             ambiguous_gap = False
@@ -1257,38 +1693,80 @@ def _parse_recovered_tasks(
                     previous = active["base"]
                 if previous is None and current is not None:
                     previous = current
+                rolled_back = False
+                advance: ProviderNativeUsage | None = None
                 if previous is not None:
-                    same_totals = (
-                        previous.input_tokens == value.input_tokens
-                        and previous.output_tokens == value.output_tokens
-                    )
+                    same_totals = same_point(previous, value)
                     if same_totals:
-                        value = merge_snapshot(previous, value)
+                        value = merge_same_point(previous, value)
                     if same_totals and counter is not None:
                         counter.repeat(value, last)
                         checkpoints[-1] = value
-                        active["end"] = current = value
+                        active["end"] = value
+                        current = value
                         active["last_local"] = counter.last
+                        merged = dict(_recovered_minima(active.get("minima")))
+                        for name, needed in counter.minima.items():
+                            merged[name] = max(merged.get(name, 0), needed)
+                        active["minima"] = tuple(sorted(merged.items()))
+                        spans = active.get("spans")
+                        if isinstance(spans, list) and spans:
+                            prior_span = spans[-1]
+                            if isinstance(prior_span, SpanConstraint):
+                                spans[-1] = SpanConstraint(
+                                    prior_span.start,
+                                    value,
+                                    dict(counter.minima),
+                                    counter.last,
+                                )
+                        active["first_last_conflict"] = (
+                            bool(active.get("first_last_conflict")) or counter.conflict
+                        )
                         if active["count"] == 1:
                             active["first_local"] = value
                             active["first_last"] = counter.last
                             active["first_last_conflict"] = counter.conflict
                             active["local_base"] = counter.local_base(value)
                         continue
-                    delta = _checked_difference(value, previous)
-                    if last and (delta.input_tokens or delta.output_tokens):
-                        _checked_difference(delta, last)
-                    if same_totals and last and (last.input_tokens or last.output_tokens):
-                        # A quota repeat from the preceding task is not local.
-                        active["end"] = current = value
-                        continue
+                    try:
+                        advance = difference(value, previous)
+                    except ValueError:
+                        rolled_back = True
+                        advance = None
+                    if rolled_back:
+                        if last is not None:
+                            try:
+                                increment_fits(last, end=value, span=None)
+                            except DomainAttributionGap as exc:
+                                raise _AttributionGap from exc
+                        previous = None
+                    else:
+                        assert advance is not None
+                        if last and (advance.input_tokens or advance.output_tokens):
+                            _checked_difference(advance, last)
+                            try:
+                                increment_fits(last, end=value, span=advance)
+                            except DomainAttributionGap as exc:
+                                raise _AttributionGap from exc
+                        if same_totals and last and (last.input_tokens or last.output_tokens):
+                            # A quota repeat from the preceding task is not local.
+                            active["end"] = value
+                            current = value
+                            continue
                 counter = _LocalCounter(previous, last)
+                counter.bind(value)
                 checkpoints.append(value)
+                spans = active.get("spans")
+                if isinstance(spans, list):
+                    spans.append(
+                        SpanConstraint(previous, value, dict(counter.minima), counter.last)
+                    )
                 count = active["count"]
                 active["count"] = (count if isinstance(count, int) else 0) + 1
                 if active["count"] == 1:
                     active["first_local"] = value
-                    active["first_last"] = last
+                    active["first_last"] = counter.last
+                    active["first_last_conflict"] = counter.conflict
                     active["local_base"] = counter.local_base(value)
                 elif active.get("ambiguous_gap") or active["local_base"] is None:
                     # A later last usage must not shrink an in-task span.
@@ -1296,7 +1774,12 @@ def _parse_recovered_tasks(
             except ValueError:
                 diagnostic = "codex_rollout_attribution_gap"
                 break
-            active["last_local"] = last
+            active["last_local"] = counter.last if counter is not None else last
+            if counter is not None:
+                merged = dict(_recovered_minima(active.get("minima")))
+                for name, needed in counter.minima.items():
+                    merged[name] = max(merged.get(name, 0), needed)
+                active["minima"] = tuple(sorted(merged.items()))
             active["end"] = value
             active["measured_at"] = at.isoformat()
             current = value
@@ -1333,6 +1816,21 @@ def _parse_recovered_tasks(
     return tasks, diagnostic, tuple(sorted(duplicates))
 
 
+def _recovered_minima(value: object) -> tuple[tuple[str, int], ...]:
+    if not isinstance(value, tuple):
+        return ()
+    items: list[tuple[str, int]] = []
+    for item in value:
+        if (
+            isinstance(item, tuple)
+            and len(item) == 2
+            and isinstance(item[0], str)
+            and isinstance(item[1], int)
+        ):
+            items.append((item[0], item[1]))
+    return tuple(items)
+
+
 def _recovered_task_from_active(
     active: dict[str, object],
     *,
@@ -1342,6 +1840,10 @@ def _recovered_task_from_active(
     stop: str | None,
     closed: bool,
 ) -> RecoveredTask:
+    raw_spans = active.get("spans")
+    spans: tuple[SpanConstraint, ...] = ()
+    if isinstance(raw_spans, list):
+        spans = tuple(span for span in raw_spans if isinstance(span, SpanConstraint))
     return RecoveredTask(
         turn_key=session_key(str(active["turn"])),
         checkpoints=checkpoints,
@@ -1362,6 +1864,7 @@ def _recovered_task_from_active(
         if isinstance(active["last_local"], ProviderNativeUsage)
         else None,
         first_last_conflict=bool(active.get("first_last_conflict")),
+        minima=_recovered_minima(active.get("minima")),
         first_last=active["first_last"]
         if isinstance(active["first_last"], ProviderNativeUsage)
         else None,
@@ -1370,6 +1873,7 @@ def _recovered_task_from_active(
         else None,
         global_gap=bool(active.get("global_gap")),
         trailing_gap=False,
+        spans=spans,
     )
 
 

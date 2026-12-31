@@ -636,7 +636,9 @@ def _settle_inside(
     frozen = None
     if interrupted and authenticated is not None and not authenticated.outcome:
         if previous is None and stopped_at is not None:
-            receipt = freeze_stopped_rollout(attempt, authenticated.invocation, stopped_at)
+            receipt = freeze_stopped_rollout(
+                attempt, authenticated.invocation, stopped_at, conn=conn
+            )
             # Publish only after the authenticated cutoff has committed. All
             # stopped-worker callers share this boundary, including abort.
             store.schedule_after_commit(

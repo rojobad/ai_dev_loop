@@ -63,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--launch-nonce", required=True)
     parser.add_argument("--dispatch-id", required=True)
     parser.add_argument("--effect-kind", required=True)
+    parser.add_argument("--db-path")
     args = parser.parse_args(argv)
 
     run_root = run_artifact_root(Path(args.artifact_root), args.run_id)
@@ -98,7 +99,12 @@ def main(argv: list[str] | None = None) -> int:
             launch_intent_sha256=args.launch_intent_sha256,
             effect_kind=effect_kind,
         )
-        outcome = _execute(evidence, run_root, args.run_id)
+        outcome = _execute(
+            evidence,
+            run_root,
+            args.run_id,
+            db_path=Path(args.db_path) if args.db_path else None,
+        )
     except Exception as exc:
         return _write_attempt_artifacts(
             stdout_path=stdout_path,
@@ -145,7 +151,13 @@ def main(argv: list[str] | None = None) -> int:
     )
 
 
-def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[str, object]:
+def _execute(
+    evidence: dict[str, object],
+    run_root: Path,
+    run_id: str,
+    *,
+    db_path: Path | None = None,
+) -> dict[str, object]:
     effect_kind = str(evidence["effect_kind"])
     raw_iteration = evidence.get("iteration")
     iteration = raw_iteration if isinstance(raw_iteration, int) else 1
@@ -309,6 +321,7 @@ def _execute(evidence: dict[str, object], run_root: Path, run_id: str) -> dict[s
         source_artifact_sha256=sha256_file(events_path),
         # Only stdout carries the usage JSONL. Keep the combined operational flag.
         capture_complete=not process.stdout_truncated,
+        db_path=db_path,
     )
     # A nonzero result with a resolved process and authenticated identity may be
     # reclassified by the scheduler's bounded post-failure capacity probe. Keep

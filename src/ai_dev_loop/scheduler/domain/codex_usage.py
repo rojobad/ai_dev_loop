@@ -325,6 +325,21 @@ def _previous_endpoint_ready(previous: CodexBoundary | None) -> bool:
     }
 
 
+def _floor_allows(
+    floor: ProviderNativeUsage,
+    point: ProviderNativeUsage,
+    complements: dict[str, int] | None = None,
+) -> bool:
+    from ai_dev_loop.scheduler.domain.codex_attribution import (
+        categories_fit_floor,
+        compatible_advance,
+    )
+
+    return compatible_advance(floor, point, complements) and categories_fit_floor(
+        floor, point, complements
+    )
+
+
 def attribute(
     current: CodexBoundary,
     previous: CodexBoundary | None,
@@ -332,6 +347,8 @@ def attribute(
     *,
     reused_origin: bool = False,
     local_increment: ProviderNativeUsage | None = None,
+    floor: ProviderNativeUsage | None = None,
+    complements: dict[str, int] | None = None,
 ) -> CodexRevision:
     complete = current.rollout.complete if current.rollout else current.closed
 
@@ -369,7 +386,15 @@ def attribute(
             or previous.attempt_id != current.previous_attempt_id
         ):
             return revision("codex_session_mismatch")
-        if previous.scope != current.scope and previous.scope != "unverified":
+        from ai_dev_loop.scheduler.domain.codex_attribution import scopes_conflict
+
+        if scopes_conflict(
+            previous.scope,
+            previous.observations,
+            current.scope,
+            current.observations,
+            previous_closed=previous.closed,
+        ):
             return revision("codex_scope_changed")
     if current.scope == "session":
         if current.bootstrap:
@@ -386,6 +411,16 @@ def attribute(
             )
             if reused_origin or (current.previous_attempt_id and not quota_retry):
                 return revision("codex_unverified_origin")
+        if floor is not None and value is not None:
+            from ai_dev_loop.scheduler.domain.codex_attribution import (
+                categories_fit_floor,
+                compatible_advance,
+            )
+
+            if not compatible_advance(floor, value, complements) or not categories_fit_floor(
+                floor, value, complements
+            ):
+                return revision("codex_counter_discontinuity")
         if current.rollout:
             if (
                 previous
@@ -404,6 +439,11 @@ def attribute(
                 return revision("codex_rollout_overlap")
             try:
                 base = current.rollout.base
+                if floor is not None:
+                    if not _floor_allows(floor, current.rollout.end, complements):
+                        return revision("codex_counter_discontinuity")
+                    if not _floor_allows(floor, base, complements):
+                        return revision("codex_counter_discontinuity")
                 # A single measurement after a gap establishes the next
                 # endpoint, without demonstrating a zero-cost interval.
                 if current.rollout.closed_after_gap and (
@@ -485,18 +525,53 @@ def attribute(
                 previous_revision is not None
                 and previous_revision.diagnostic
                 in {
-                    "codex_counter_discontinuity",
                     "codex_scope_changed",
                     "codex_session_mismatch",
                     "codex_unverified_origin",
                 }
             )
+            or (
+                floor is not None
+                and previous is not None
+                and previous.value is not None
+                and not _floor_allows(floor, previous.value, complements)
+            )
         ):
-            return revision("codex_boundary_gap")
+            excluded = previous_revision is not None and previous_revision.diagnostic in {
+                "codex_scope_changed",
+                "codex_session_mismatch",
+                "codex_unverified_origin",
+            }
+            if (
+                not excluded
+                and floor is not None
+                and value is not None
+                and _floor_allows(floor, value, complements)
+                and previous is not None
+                and previous.closed
+                and previous.value is not None
+                and _floor_allows(floor, previous.value, complements)
+            ):
+                base = previous.value
+                if current.fallback_base is not None:
+                    try:
+                        base = merge_snapshot(base, current.fallback_base)
+                    except ValueError:
+                        return revision("codex_rollout_attribution_gap")
+                try:
+                    if current.first_snapshot is not None:
+                        difference(current.first_snapshot, base)
+                    value = difference(value, base)
+                except ValueError:
+                    return revision("codex_counter_discontinuity")
+            else:
+                return revision("codex_boundary_gap")
         else:
             if previous is None or previous.value is None:
                 return revision("codex_boundary_gap")
             base = previous.value
+            if floor is not None and not _floor_allows(floor, base, complements):
+                return revision("codex_boundary_gap")
             if current.fallback_base is not None:
                 try:
                     base = merge_snapshot(base, current.fallback_base)

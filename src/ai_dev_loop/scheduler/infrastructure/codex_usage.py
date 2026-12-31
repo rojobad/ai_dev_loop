@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 
 from pydantic import ValidationError
 
 from ai_dev_loop.scheduler.application.contracts import usage_statistics_corrupt
+from ai_dev_loop.scheduler.domain.codex_attribution import (
+    ChainState,
+    copy_chain_state,
+    observe_chain_point,
+    reusable_close,
+)
 from ai_dev_loop.scheduler.domain.codex_usage import (
     CodexBoundary,
     CodexRevision,
@@ -15,8 +22,53 @@ from ai_dev_loop.scheduler.domain.codex_usage import (
     session_key,
 )
 from ai_dev_loop.scheduler.domain.common import payload_sha256
-from ai_dev_loop.scheduler.domain.token_usage import UsageObservationV1
+from ai_dev_loop.scheduler.domain.token_usage import ProviderNativeUsage, UsageObservationV1
 from ai_dev_loop.scheduler.domain.usage_facts import canonical_sha256
+
+
+@dataclass(frozen=True)
+class _PathChainCache:
+    """One linear prefix of immutable, closed session counters."""
+
+    attempt_id: str
+    revision_id: str
+    rowid: int
+    missing_id: str | None
+    state: ChainState
+
+
+_PATH_CACHES: dict[str, _PathChainCache] = {}
+
+
+def _database_path(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute("PRAGMA database_list").fetchone()
+    return str(row[2]) if row and row[2] else None
+
+
+def _selected_revision_id(conn: sqlite3.Connection, attempt_id: str) -> str | None:
+    row = conn.execute(
+        "SELECT revision_id FROM scheduler_codex_usage_active WHERE attempt_id=?",
+        (attempt_id,),
+    ).fetchone()
+    return str(row[0]) if row is not None else None
+
+
+def _cached_prefix(conn: sqlite3.Connection, path: str, previous_id: str) -> _PathChainCache | None:
+    cached = _PATH_CACHES.get(path)
+    if cached is None or cached.attempt_id != previous_id:
+        return None
+    # The append log is read in the writer's snapshot. A rollback or a
+    # competing append can invalidate a chain even when its tip is unchanged.
+    tail = conn.execute(
+        "SELECT rowid,revision_id FROM scheduler_codex_usage_revisions ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    if tail is None or (tail[0], tail[1]) != (cached.rowid, cached.revision_id):
+        return None
+    if _selected_revision_id(conn, previous_id) != cached.revision_id:
+        return None
+    if cached.missing_id and _selected_revision_id(conn, cached.missing_id) is not None:
+        return None
+    return cached
 
 
 def seed_historical_identities(conn: sqlite3.Connection) -> None:
@@ -148,7 +200,101 @@ def selected(
     return bound, revision
 
 
-def _select(conn: sqlite3.Connection, bound: CodexBoundary) -> bool:
+def _state_after(
+    conn: sqlite3.Connection,
+    attempt_id: str | None,
+    cache: dict[str, ChainState],
+) -> ChainState:
+    if not attempt_id:
+        return ChainState()
+    cached = cache.get(attempt_id)
+    if cached is not None:
+        return cached
+    missing: list[str] = []
+    current: str | None = attempt_id
+    state = ChainState()
+    while current:
+        cached = cache.get(current)
+        if cached is not None:
+            state = copy_chain_state(cached)
+            break
+        missing.append(current)
+        prior = selected(conn, current)
+        if prior is None:
+            break
+        current = prior[0].previous_attempt_id
+    for item_id in reversed(missing):
+        prior = selected(conn, item_id)
+        if prior is None:
+            # A missing predecessor is not a selected revision and must not
+            # be retained as cached chain state.
+            continue
+        bound, revision = prior
+        state = copy_chain_state(state)
+        observe_chain_point(
+            state,
+            scope=bound.scope,
+            observations=bound.observations,
+            value=bound.value,
+            rollout_end=bound.rollout.end if bound.rollout is not None else None,
+            contribution=(
+                revision.contribution.native if revision.contribution is not None else None
+            ),
+            closed=bound.closed,
+        )
+        cache[item_id] = state
+    return cache.get(attempt_id, state)
+
+
+def state_after(
+    conn: sqlite3.Connection, attempt_id: str | None, cache: dict[str, ChainState] | None = None
+) -> ChainState:
+    return _state_after(conn, attempt_id, cache if cache is not None else {})
+
+
+def floor_before_attempt(
+    conn: sqlite3.Connection, attempt_id: str
+) -> tuple[ProviderNativeUsage | None, ProviderNativeUsage | None, ProviderNativeUsage | None]:
+    """Return the demonstrated floor, reusable origin and stdout-only close."""
+    previous_id = predecessor(conn, attempt_id)
+    if not previous_id:
+        return None, None, None
+    state = state_after(conn, previous_id)
+    origin = None
+    stdout_close = None
+    prior = selected(conn, previous_id)
+    if prior is not None:
+        bound = prior[0]
+        origin = reusable_close(
+            scope=bound.scope,
+            closed=bound.closed,
+            rollout_end=bound.rollout.end if bound.rollout is not None else None,
+            value=bound.value,
+            state=state,
+        )
+        if (
+            origin is not None
+            and bound.closed
+            and bound.rollout is None
+            and bound.fallback_task is None
+        ):
+            stdout_close = origin
+    return state.floor, origin, stdout_close
+
+
+def _chain_state(
+    conn: sqlite3.Connection, bound: CodexBoundary, cache: dict[str, ChainState]
+) -> ChainState:
+    return _state_after(conn, bound.previous_attempt_id, cache)
+
+
+def _chain_floor(
+    conn: sqlite3.Connection, bound: CodexBoundary, cache: dict[str, ChainState]
+) -> ProviderNativeUsage | None:
+    return _chain_state(conn, bound, cache).floor
+
+
+def _select(conn: sqlite3.Connection, bound: CodexBoundary, cache: dict[str, ChainState]) -> bool:
     prior = selected(conn, bound.previous_attempt_id) if bound.previous_attempt_id else None
     # Recovery edges govern subtraction. Freshness also requires that no
     # earlier authenticated attempt anywhere in the ledger claimed the key.
@@ -164,8 +310,20 @@ def _select(conn: sqlite3.Connection, bound: CodexBoundary) -> bool:
         ).fetchone()
         is not None
     )
-    revision = attribute(bound, *(prior or (None, None)), reused_origin=reused)
-    conn.execute(
+    path = _database_path(conn)
+    previous_id = bound.previous_attempt_id
+    prefix = _cached_prefix(conn, path, previous_id) if path and previous_id and prior else None
+    if prefix is not None:
+        cache.setdefault(prefix.attempt_id, copy_chain_state(prefix.state))
+    prior_state = _state_after(conn, previous_id, cache)
+    revision = attribute(
+        bound,
+        *(prior or (None, None)),
+        reused_origin=reused,
+        floor=prior_state.floor,
+        complements=prior_state.complements,
+    )
+    inserted = conn.execute(
         """INSERT INTO scheduler_codex_usage_revisions VALUES(?,?,?)
         ON CONFLICT(revision_id) DO NOTHING""",
         (revision.digest(), revision.boundary_id, revision.model_dump_json()),
@@ -176,6 +334,26 @@ def _select(conn: sqlite3.Connection, bound: CodexBoundary) -> bool:
         WHERE revision_id<>excluded.revision_id""",
         (bound.attempt_id, revision.digest()),
     )
+    cache.pop(bound.attempt_id, None)
+    state = _state_after(conn, bound.attempt_id, cache)
+    # Mutable gaps and contribution-dependent turns stay local to _propagate.
+    # Only a new append can extend a verified prefix, never a replay.
+    if path:
+        _PATH_CACHES.pop(path, None)
+        if (
+            inserted.rowcount == 1
+            and inserted.lastrowid is not None
+            and bound.closed
+            and bound.scope == "session"
+            and (prior is None or prefix is not None)
+        ):
+            _PATH_CACHES[path] = _PathChainCache(
+                bound.attempt_id,
+                revision.digest(),
+                inserted.lastrowid,
+                prefix.missing_id if prefix is not None else previous_id,
+                copy_chain_state(state),
+            )
     return changed.rowcount == 1
 
 
@@ -240,11 +418,16 @@ def remember_identity(conn: sqlite3.Connection, attempt_id: str, key: str) -> No
 
 
 def _propagate(conn: sqlite3.Connection, pending: list[CodexBoundary]) -> None:
-    # Propagate only while the selected revision actually changes.
+    # Floor and continuity can change even when an intermediate gap revision
+    # stays the same. Reselect every dependent attempt in causal order.
+    seen: set[str] = set()
+    cache: dict[str, ChainState] = {}
     while pending:
         current = pending.pop()
-        if not _select(conn, current):
+        if current.attempt_id in seen:
             continue
+        seen.add(current.attempt_id)
+        _select(conn, current, cache)
         for row in conn.execute(
             """SELECT DISTINCT attempt_id FROM scheduler_codex_usage_boundaries
                 WHERE previous_attempt_id=?""",
@@ -253,3 +436,11 @@ def _propagate(conn: sqlite3.Connection, pending: list[CodexBoundary]) -> None:
             successor = selected(conn, row[0])
             if successor and successor[0].previous_attempt_id == current.attempt_id:
                 pending.append(successor[0])
+            elif successor is None:
+                latest = conn.execute(
+                    """SELECT payload FROM scheduler_codex_usage_boundaries
+                    WHERE attempt_id=? ORDER BY rowid DESC LIMIT 1""",
+                    (row[0],),
+                ).fetchone()
+                if latest:
+                    pending.append(CodexBoundary.model_validate_json(latest[0]))

@@ -7,7 +7,17 @@ import json
 import sqlite3
 from datetime import datetime
 
-from ai_dev_loop.scheduler.application.codex_rollout import capture
+from ai_dev_loop.scheduler.application.codex_rollout import (
+    capture,
+    frozen_cutoff_status,
+    turn_id_for_key,
+)
+from ai_dev_loop.scheduler.domain.codex_attribution import (
+    AttributionGap,
+    compatible_advance,
+    reusable_close,
+    revalidate_enriched_point,
+)
 from ai_dev_loop.scheduler.domain.codex_contract import (
     BOOTSTRAP_CODEX_IMPLEMENTER_EFFECT_KIND,
     BOOTSTRAP_CODEX_REVIEW_EFFECT_KIND,
@@ -16,10 +26,10 @@ from ai_dev_loop.scheduler.domain.codex_usage import (
     CodexBoundary,
     RolloutClosure,
     RolloutInterval,
+    RolloutPrefix,
     Scope,
     StoppedRolloutV1,
     endpoint,
-    merge_snapshot,
     session_key,
 )
 from ai_dev_loop.scheduler.domain.token_usage import ProviderNativeUsage, UsageObservationV1
@@ -29,11 +39,79 @@ from ai_dev_loop.scheduler.infrastructure.codex_usage import (
     historical,
     predecessor,
     publish,
+    selected,
+    state_after,
 )
 from ai_dev_loop.scheduler.infrastructure.protected_artifacts import ProtectedArtifactStore
 from ai_dev_loop.scheduler.infrastructure.readonly_protected_artifacts import (
     ReadOnlyProtectedArtifactStore,
 )
+
+
+def _floor_allows_usage(
+    floor: ProviderNativeUsage | None, point: ProviderNativeUsage | None
+) -> bool:
+    return compatible_advance(floor, point)
+
+
+def _frozen_rollout_match(
+    stored: dict[str, object] | None, recaptured: dict[str, object]
+) -> dict[str, object] | None:
+    raw = recaptured.get("usage_rollout")
+    if not isinstance(raw, dict):
+        error = recaptured.get("usage_rollout_error")
+        if error in {
+            "codex_rollout_conflict",
+            "codex_rollout_attribution_gap",
+            "codex_rollout_global_gap",
+        }:
+            return None
+        return stored if isinstance(stored, dict) else None
+    if not isinstance(stored, dict):
+        return raw
+    frozen = RolloutInterval.model_validate(stored)
+    candidate = RolloutInterval.model_validate(raw)
+    if (
+        candidate.session_key != frozen.session_key
+        or candidate.turn_key != frozen.turn_key
+        or candidate.prior != frozen.prior
+        or candidate.prefix != frozen.prefix
+        or candidate.start != frozen.start
+        or candidate.stop != frozen.stop
+    ):
+        return stored
+    return raw
+
+
+def _adopt_frozen_recapture(
+    stored: dict[str, object] | None,
+    recaptured: dict[str, object],
+    *,
+    sid: str,
+    cutoff: RolloutPrefix | None,
+) -> dict[str, object] | None:
+    raw = recaptured.get("usage_rollout")
+    if isinstance(raw, dict):
+        return _frozen_rollout_match(stored, recaptured)
+    if not isinstance(stored, dict):
+        return None
+    error = recaptured.get("usage_rollout_error")
+    if (
+        cutoff is not None
+        and error
+        in {
+            "codex_rollout_conflict",
+            "codex_rollout_attribution_gap",
+            "codex_rollout_global_gap",
+        }
+        and frozen_cutoff_status(sid, cutoff) == "match"
+    ):
+        return None
+    return stored
+
+
+class _RolloutCoverageGap(Exception):
+    """Recapture could not prove a comparable span. This is not an integrity conflict."""
 
 
 def authenticated_key(
@@ -62,10 +140,27 @@ def freeze_stopped_rollout(
     attempt: sqlite3.Row,
     invocation: dict[str, object],
     stop: datetime,
+    conn: sqlite3.Connection | None = None,
 ) -> tuple[str, str, str]:
     """Pin the stopped worker's numeric evidence (including absence) before fact writes."""
     sid = invocation.get("reviewer_session_id") or invocation.get("session_id")
-    result = capture(invocation, sid, stop=stop) if isinstance(sid, str) and sid else {}
+    floor = origin = stdout_close = None
+    if conn is not None:
+        from ai_dev_loop.scheduler.infrastructure.codex_usage import floor_before_attempt
+
+        floor, origin, stdout_close = floor_before_attempt(conn, str(attempt["attempt_id"]))
+    result = (
+        capture(
+            invocation,
+            sid,
+            stop=stop,
+            floor=floor,
+            origin=origin,
+            stdout_close=stdout_close,
+        )
+        if isinstance(sid, str) and sid
+        else {}
+    )
     launch = attempt["launch_intent_sha256"]
     receipt = StoppedRolloutV1.model_validate(
         {"launch_digest": launch, "stop": stop.isoformat(), **result}
@@ -201,7 +296,7 @@ def materialize(
             outcome = frozen or {}
     if (
         key
-        and scope != "turn"
+        and (scope != "turn" or not items)
         and outcome.get("usage_rollout_error")
         in ("codex_rollout_global_gap", "codex_rollout_attribution_gap", "codex_rollout_conflict")
     ):
@@ -220,12 +315,92 @@ def materialize(
         )
     ):
         diagnostic = str(outcome["usage_rollout_error"])
+    previous_id = predecessor(conn, attempt_id)
+    prior = selected(conn, previous_id) if previous_id else None
+    floor_state = state_after(conn, previous_id) if previous_id else None
+    floor = floor_state.floor if floor_state is not None else None
+    origin = None
+    stdout_close = None
+    if prior is not None and floor_state is not None:
+        bound = prior[0]
+        origin = reusable_close(
+            scope=bound.scope,
+            closed=bound.closed,
+            rollout_end=bound.rollout.end if bound.rollout is not None else None,
+            value=bound.value,
+            state=floor_state,
+        )
+        if (
+            origin is not None
+            and bound.closed
+            and bound.rollout is None
+            and bound.fallback_task is None
+        ):
+            stdout_close = origin
+    stored_rollout = outcome.get("usage_rollout")
+    if key and (not items) and scope == "turn":
+        sid = outcome.get("session_id") or invocation.get("session_id")
+        if isinstance(sid, str) and sid:
+            cutoff = None
+            stored_interval = None
+            if isinstance(stored_rollout, dict):
+                stored_interval = RolloutInterval.model_validate(stored_rollout)
+                cutoff = stored_interval.prefix
+            elif isinstance(outcome.get("usage_fallback_task"), dict):
+                cutoff = RolloutClosure.model_validate(outcome["usage_fallback_task"]).prefix
+            turn = (
+                turn_id_for_key(sid, cutoff, stored_interval.turn_key)
+                if cutoff is not None and stored_interval is not None
+                else None
+            )
+            if turn is not None and stored_interval is not None:
+                recaptured = capture(
+                    invocation,
+                    sid,
+                    start=datetime.fromisoformat(stored_interval.start),
+                    stop=datetime.fromisoformat(stored_interval.stop),
+                    turn=turn,
+                    has_stdout=False,
+                    floor=floor,
+                    origin=origin,
+                    stdout_close=stdout_close,
+                    cutoff=cutoff,
+                )
+                adopted = _adopt_frozen_recapture(
+                    stored_rollout if isinstance(stored_rollout, dict) else None,
+                    recaptured,
+                    sid=sid,
+                    cutoff=cutoff,
+                )
+                if adopted is not None:
+                    stored_rollout = adopted
+                    outcome = {**outcome, "usage_rollout": adopted}
+                elif recaptured.get("usage_rollout_error") and not stored_rollout:
+                    outcome = {**outcome, **recaptured}
+                elif (
+                    stored_rollout
+                    and adopted is None
+                    and recaptured.get("usage_rollout_error")
+                    in {
+                        "codex_rollout_conflict",
+                        "codex_rollout_attribution_gap",
+                        "codex_rollout_global_gap",
+                    }
+                ):
+                    stored_rollout = None
+                    outcome = {
+                        **outcome,
+                        "usage_rollout_error": recaptured.get("usage_rollout_error"),
+                    }
     if (
         key
-        and outcome.get("usage_rollout")
-        and (interrupted or (diagnostic in (None, "codex_missing_boundary") and scope != "turn"))
+        and stored_rollout
+        and (
+            interrupted
+            or (diagnostic in (None, "codex_missing_boundary") and (scope != "turn" or not items))
+        )
     ):
-        candidate = RolloutInterval.model_validate(outcome["usage_rollout"])
+        candidate = RolloutInterval.model_validate(stored_rollout)
         try:
             if (
                 candidate.session_key != key
@@ -234,10 +409,85 @@ def materialize(
                 or bool(candidate.prior) == bootstrap
             ):
                 raise ValueError("unbound rollout")
-            if value:
-                candidate = RolloutInterval.model_validate(
-                    {**candidate.model_dump(), "end": merge_snapshot(candidate.end, value)}
+            sid = outcome.get("session_id") or invocation.get("session_id")
+            # Looking up a rollout key does not authenticate a turn missing
+            # from stdout. Preserve a gap the worker could not bridge.
+            if (
+                stdout_close is not None
+                and invocation.get("usage_prefix_gap")
+                and not candidate.complete
+            ):
+                origin = stdout_close = None
+            extra_origin = (
+                origin is not None
+                and candidate.base.cached_input_tokens is None
+                and origin.cached_input_tokens is not None
+                and origin.input_tokens == candidate.base.input_tokens
+                and origin.output_tokens == candidate.base.output_tokens
+            )
+            crossed = floor is not None and not _floor_allows_usage(floor, candidate.base)
+            origin_ready = origin is not None
+            recapture_turn = (
+                turn_id_for_key(sid, candidate.prefix, candidate.turn_key)
+                if isinstance(sid, str) and sid
+                else None
+            )
+            if (
+                isinstance(sid, str)
+                and sid
+                and recapture_turn is not None
+                and (extra_origin or crossed or origin_ready)
+            ):
+                recaptured = capture(
+                    invocation,
+                    sid,
+                    start=datetime.fromisoformat(candidate.start),
+                    stop=datetime.fromisoformat(candidate.stop),
+                    turn=recapture_turn,
+                    has_stdout=bool(value) and scope == "session",
+                    stdout_endpoint=value if scope == "session" else None,
+                    floor=floor,
+                    origin=origin,
+                    stdout_close=stdout_close,
+                    cutoff=candidate.prefix,
                 )
+                recapture_error = recaptured.get("usage_rollout_error")
+                adopted = _adopt_frozen_recapture(
+                    candidate.model_dump(mode="json"),
+                    recaptured,
+                    sid=sid,
+                    cutoff=candidate.prefix,
+                )
+                if adopted is not None:
+                    candidate = RolloutInterval.model_validate(adopted)
+                elif recapture_error == "codex_rollout_conflict":
+                    raise ValueError("enriched endpoint contradicts retained constraints")
+                elif recapture_error in {
+                    "codex_rollout_attribution_gap",
+                    "codex_rollout_global_gap",
+                }:
+                    raise _RolloutCoverageGap(str(recapture_error))
+                elif adopted is None and recapture_error:
+                    raise ValueError("frozen recapture contradicted stored interval")
+            if value:
+                try:
+                    enriched = revalidate_enriched_point(
+                        candidate.end,
+                        value,
+                        base=candidate.base,
+                        last=candidate.local_increment,
+                        previous=candidate.first_local if candidate.count == 2 else None,
+                        origin=origin,
+                    )
+                except AttributionGap as exc:
+                    raise ValueError("enriched endpoint contradicts retained constraints") from exc
+                candidate = RolloutInterval.model_validate(
+                    {**candidate.model_dump(), "end": enriched}
+                )
+        except _RolloutCoverageGap as exc:
+            diagnostic = str(exc)
+            value = None
+            rollout = None
         except ValueError:
             diagnostic = "codex_rollout_conflict"
             value = None
@@ -260,8 +510,10 @@ def materialize(
             fallback_base = ProviderNativeUsage.model_validate(base)
         if value and fact.coverage == "complete" and outcome.get("usage_fallback_task"):
             fallback_task = RolloutClosure.model_validate(outcome["usage_fallback_task"])
-            prior = fallback_task.prior
-            if (prior.model_dump() if prior else None) != invocation.get("usage_prefix"):
+            fallback_prior = fallback_task.prior
+            if (fallback_prior.model_dump() if fallback_prior else None) != invocation.get(
+                "usage_prefix"
+            ):
                 raise ValueError("unbound fallback task")
     publish(
         conn,
