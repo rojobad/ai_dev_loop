@@ -380,6 +380,25 @@ def _usage(raw: object) -> ProviderNativeUsage:
         raise _AttributionGap from exc
 
 
+def _is_empty_last_repeat(
+    previous: ProviderNativeUsage | None, value: ProviderNativeUsage, last: object
+) -> bool:
+    """Ignore a Codex quota notice only when it repeats an observed snapshot exactly."""
+    if not isinstance(last, dict) or previous is None or previous != value:
+        return False
+    # Codex can leave a positive total in an otherwise empty last_token_usage.
+    # It proves neither a new increment nor a measured zero for the current turn.
+    total = last.get("total_tokens")
+    return (
+        type(total) is int
+        and total > 0
+        and bool(value.input_tokens or value.output_tokens)
+        and "input_tokens" in last
+        and "output_tokens" in last
+        and all(type(v) is int and v == 0 for k, v in last.items() if k != "total_tokens")
+    )
+
+
 class _AttributionGap(ValueError):
     """The session total cannot establish the contribution of this task."""
 
@@ -804,6 +823,8 @@ def _interval(
         elif event == "token_count" and payload.get("info") is not None:
             info = payload["info"]
             value = _usage(info["total_token_usage"])
+            if _is_empty_last_repeat(current, value, info.get("last_token_usage")):
+                continue
             last = (
                 _usage(info["last_token_usage"])
                 if info.get("last_token_usage") is not None
@@ -1683,6 +1704,8 @@ def _parse_recovered_tasks(
             try:
                 info = payload["info"]
                 value = _usage(info["total_token_usage"])
+                if _is_empty_last_repeat(current, value, info.get("last_token_usage")):
+                    continue
                 last = (
                     _usage(info["last_token_usage"])
                     if info.get("last_token_usage") is not None

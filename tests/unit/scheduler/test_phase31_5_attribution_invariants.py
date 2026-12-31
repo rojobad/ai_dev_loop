@@ -482,6 +482,117 @@ def test_g3_repeated_event_does_not_double_count(
     assert frozen.tasks[1].count == 1
 
 
+def _empty_last_with_total() -> dict[str, int]:
+    return {
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_output_tokens": 0,
+        "total_tokens": 23083,
+    }
+
+
+@pytest.mark.parametrize("position", ["start", "middle", "end"])
+def test_empty_last_repeat_preserves_turn_and_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, position: str
+) -> None:
+    path = local(tmp_path, monkeypatch)
+    invocation, start = _anchor_after_prior(path, 50000)
+    notices = [(usage(50100), usage(100)), (usage(50130), usage(30))]
+    index = {"start": 0, "middle": 1, "end": 2}[position]
+    point = [50000, 50100, 50130][index]
+    notices[index:index] = [(usage(point), _empty_last_with_total())] * 2
+    _write_notices(path, "b", notices)
+    captured = _capture(invocation, start, "b")
+    write(path, task("c", 50150, at=NOW + timedelta(seconds=2), last=20))
+    frozen = codex_rollout.freeze_authenticated_rollout(SID)
+    assert frozen.diagnostic is None
+    assert [item.turn_key for item in frozen.tasks] == [session_key(t) for t in "abc"]
+    _, turn, successor = frozen.tasks
+    assert turn.count == 2
+    assert turn.last_local == _native(30)
+    assert turn.checkpoints == (_native(50100), _native(50130))
+    assert successor.base == _native(50130)
+    assert successor.end == _native(50150)
+    interval = RolloutInterval.model_validate(captured["usage_rollout"])
+    assert interval.complete and interval.count == 2
+    assert difference(interval.end, interval.base).total_tokens == 130
+
+
+@pytest.mark.parametrize(
+    ("point", "override"),
+    [
+        (50101, {}),
+        (50099, {}),
+        (50100, {"input_tokens": 1}),
+        (50100, {"cached_input_tokens": 1}),
+        (50100, {"output_tokens": False}),
+        (50100, {"total_tokens": -1}),
+        (50100, {"total_tokens": True}),
+    ],
+)
+def test_empty_last_repeat_still_rejects_invalid_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, point: int, override: dict[str, int]
+) -> None:
+    path = local(tmp_path, monkeypatch)
+    invocation, start = _anchor_after_prior(path, 50000)
+    _write_notices(
+        path,
+        "b",
+        [(usage(50100), usage(100)), (usage(point), _empty_last_with_total() | override)],
+    )
+    captured = _capture(invocation, start, "b")
+    assert captured.get("usage_rollout_error") == "codex_rollout_attribution_gap"
+    frozen = codex_rollout.freeze_authenticated_rollout(SID)
+    assert frozen.diagnostic == "codex_rollout_attribution_gap"
+    assert [item.turn_key for item in frozen.tasks] == [session_key("a")]
+
+
+def test_empty_last_repeat_cannot_hide_changed_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = local(tmp_path, monkeypatch)
+    invocation, start = _anchor_after_prior(path, 50000)
+    _write_notices(
+        path,
+        "b",
+        [
+            (_cache_usage(50100, 20), usage(100)),
+            (_cache_usage(50100, 21), _empty_last_with_total()),
+        ],
+    )
+    assert _capture(invocation, start, "b").get("usage_rollout_error") == (
+        "codex_rollout_attribution_gap"
+    )
+    assert codex_rollout.freeze_authenticated_rollout(SID).diagnostic == (
+        "codex_rollout_attribution_gap"
+    )
+
+
+def test_empty_last_repeat_needs_a_prior_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = local(tmp_path, monkeypatch)
+    _write_notices(path, "a", [(usage(50000), _empty_last_with_total())])
+    frozen = codex_rollout.freeze_authenticated_rollout(SID)
+    assert frozen.diagnostic == "codex_rollout_attribution_gap"
+    assert not frozen.tasks
+
+
+def test_empty_last_repeat_alone_is_not_a_measured_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = local(tmp_path, monkeypatch)
+    invocation, start = _anchor_after_prior(path, 50000)
+    _write_notices(path, "b", [(usage(50000), _empty_last_with_total())])
+    assert "usage_rollout" not in _capture(invocation, start, "b")
+    frozen = codex_rollout.freeze_authenticated_rollout(SID)
+    assert frozen.diagnostic is None
+    assert frozen.tasks[1].count == 0
+    assert frozen.tasks[1].last_local is None
+
+
 def test_s1_foreign_span_keeps_local_twenty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
